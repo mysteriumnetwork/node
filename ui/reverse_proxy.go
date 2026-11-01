@@ -82,7 +82,7 @@ func ReverseTequilapiProxy(tequilapiAddress string, tequilapiPort int, authentic
 
 		// authenticate all but the authentication routes
 		if tequil.IsProtectedRoute(c.Request.URL.Path) {
-			authToken, err := auth.TokenFromContext(c)
+			authToken, err := auth.TokenFromContext(c, authenticator.CookieName())
 			if err != nil {
 				c.AbortWithStatus(http.StatusBadRequest)
 				return

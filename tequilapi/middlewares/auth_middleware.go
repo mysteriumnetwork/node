@@ -28,6 +28,7 @@ import (
 
 type jwtAuthenticator interface {
 	ValidateToken(token string) (bool, error)
+	CookieName() string
 }
 
 // ApplyMiddlewareTokenAuth creates token authenticator
@@ -37,7 +38,7 @@ func ApplyMiddlewareTokenAuth(authenticator jwtAuthenticator) gin.HandlerFunc {
 			return
 		}
 
-		token, err := auth.TokenFromContext(c)
+		token, err := auth.TokenFromContext(c, authenticator.CookieName())
 		if err != nil {
 			c.AbortWithStatus(http.StatusBadRequest)
 			return

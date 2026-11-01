@@ -59,6 +59,7 @@ type apiServer struct {
 
 type jwtAuthenticator interface {
 	ValidateToken(token string) (bool, error)
+	CookieName() string
 }
 
 // NewServer creates http api server for given address port and http handler

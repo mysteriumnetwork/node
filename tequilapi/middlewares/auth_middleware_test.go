@@ -32,6 +32,8 @@ type MockAuthenticator struct {
 	Err error
 }
 
+func (m *MockAuthenticator) CookieName() string { return "token_test" }
+
 func (m *MockAuthenticator) ValidateToken(token string) (bool, error) {
 	return false, m.Err
 }
