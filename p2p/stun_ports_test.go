@@ -18,6 +18,7 @@
 package p2p
 
 import (
+	"context"
 	"net"
 	"sync"
 	"testing"
@@ -111,4 +112,48 @@ func TestStunPorts_restrictedReturnsSTUNPort(t *testing.T) {
 
 	assert.Equal(t, []int{local + testPortShift}, ports)
 	assert.Equal(t, []string{"restricted"}, events.natTypes)
+}
+
+// With manual port forwarding or UPnP (no start function) the provider announces the local ports,
+// which passed the global reachability check, not the port STUN saw. STUN still runs, so the NAT
+// type is still reported.
+func TestAdvertisedPorts_forwardedPortsKeepLocalPorts(t *testing.T) {
+	useShiftingSTUNServers(t)
+	local := freeUDPPort(t)
+	events := &stunEventRecorder{}
+
+	ports := advertisedPorts(identity.FromAddress("0x0000000000000000000000000000000000000001"), events, []int{local}, nil)
+
+	assert.Equal(t, []int{local}, ports)
+	assert.Equal(t, []string{"restricted"}, events.natTypes)
+}
+
+// Hole punching (a start function) keeps the ports STUN saw, as before.
+func TestAdvertisedPorts_holePunchingKeepsSTUNPorts(t *testing.T) {
+	useShiftingSTUNServers(t)
+	local := freeUDPPort(t)
+	events := &stunEventRecorder{}
+	start := func(ctx context.Context, peerIP string, peerPorts, localPorts []int) ([]*net.UDPConn, error) {
+		return nil, nil
+	}
+
+	ports := advertisedPorts(identity.FromAddress("0x0000000000000000000000000000000000000001"), events, []int{local}, start)
+
+	assert.Equal(t, []int{local + testPortShift}, ports)
+	assert.Equal(t, []string{"restricted"}, events.natTypes)
+}
+
+// When the router keeps the port, STUN sees the local port and nothing changes for any method.
+func TestAdvertisedPorts_routerKeepsPortSameForAllMethods(t *testing.T) {
+	same := func(p int) int { return p }
+	config.Current.SetDefault(config.FlagSTUNservers.Name, []string{fakeSTUNServer(t, same), fakeSTUNServer(t, same)})
+	t.Cleanup(func() { config.Current.SetDefault(config.FlagSTUNservers.Name, []string{}) })
+	local := freeUDPPort(t)
+	start := func(ctx context.Context, peerIP string, peerPorts, localPorts []int) ([]*net.UDPConn, error) {
+		return nil, nil
+	}
+	id := identity.FromAddress("0x0000000000000000000000000000000000000001")
+
+	assert.Equal(t, []int{local}, advertisedPorts(id, &stunEventRecorder{}, []int{local}, nil))
+	assert.Equal(t, []int{local}, advertisedPorts(id, &stunEventRecorder{}, []int{local}, start))
 }

@@ -347,7 +347,7 @@ func (m *listener) providerStartConfigExchange(providerID identity.Identity, ser
 
 		p2pConnConfig.publicIP = publicIP
 		p2pConnConfig.localPorts = localPorts
-		p2pConnConfig.publicPorts = stunPorts(providerID, m.eventBus, localPorts...)
+		p2pConnConfig.publicPorts = advertisedPorts(providerID, m.eventBus, localPorts, start)
 		p2pConnConfig.upnpPortsRelease = portsRelease
 		p2pConnConfig.start = start
 
@@ -375,6 +375,18 @@ func (m *listener) providerStartConfigExchange(providerID identity.Identity, ser
 		return fmt.Errorf("could not publish message via broker: %w", err)
 	}
 	return nil
+}
+
+// advertisedPorts returns the ports the consumer is told to connect to. STUN still runs, so the
+// detected NAT type is reported as before. With manual port forwarding or UPnP (start == nil) the
+// local ports passed the global reachability check as they are, so those are announced; a STUN port
+// can differ from them when the router changes the source port. Hole punching keeps the STUN ports.
+func advertisedPorts(id identity.Identity, bus eventbus.Publisher, localPorts []int, start nat.StartPorts) []int {
+	stunned := stunPorts(id, bus, localPorts...)
+	if start == nil {
+		return localPorts
+	}
+	return stunned
 }
 
 // prepareReversePorts acquires ports for connections to a consumer that accepts
