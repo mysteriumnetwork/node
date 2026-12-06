@@ -18,15 +18,19 @@
 package pingpong
 
 import (
+	"encoding/hex"
 	"errors"
 	"math/big"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/identity/registry"
 	"github.com/mysteriumnetwork/node/session/pingpong/event"
+	"github.com/mysteriumnetwork/payments/bindings"
 	"github.com/mysteriumnetwork/payments/client"
 	"github.com/mysteriumnetwork/payments/crypto"
 	"github.com/mysteriumnetwork/payments/units"
@@ -93,4 +97,213 @@ func TestPromiseSettler_RetriesOnEveryPromiseAfterFailure(t *testing.T) {
 	}
 
 	assert.Equal(t, 1, requests, "after a failed settlement request the node should back off instead of sending a new request on every promise")
+}
+
+// The wait only applies while it lasts: before it ends needsSettling says no, after it ends the
+// normal decision is made again.
+func TestPromiseSettler_needsSettlingWaitsAfterFailedSettlement(t *testing.T) {
+	settler := hermesPromiseSettler{}
+	promise := crypto.Promise{Amount: units.FloatEthToBigIntWei(21)} // example: above MaxUnSettledAmount (20)
+	channel := NewHermesChannel("1", mockID, hermesID,
+		client.ProviderChannel{Stake: big.NewInt(0), Settled: big.NewInt(0)},
+		HermesPromise{Promise: promise}, beneficiaryID)
+
+	waiting := settlementState{
+		registered:           true,
+		settleInProgress:     map[common.Address]struct{}{},
+		autoSettleRetryAfter: map[common.Address]time.Time{hermesID: time.Now().Add(time.Hour)},
+	}
+	needs, _ := settler.needsSettling(waiting, cfg.BalanceThreshold, cfg.MaxFeeThreshold, cfg.MinAutoSettleAmount, cfg.MaxUnSettledAmount, channel, 0)
+	assert.False(t, needs)
+
+	expired := settlementState{
+		registered:           true,
+		settleInProgress:     map[common.Address]struct{}{},
+		autoSettleRetryAfter: map[common.Address]time.Time{hermesID: time.Now().Add(-time.Second)},
+	}
+	needs, _ = settler.needsSettling(expired, cfg.BalanceThreshold, cfg.MaxFeeThreshold, cfg.MinAutoSettleAmount, cfg.MaxUnSettledAmount, channel, 0)
+	assert.True(t, needs)
+
+	otherHermes := settlementState{
+		registered:           true,
+		settleInProgress:     map[common.Address]struct{}{},
+		autoSettleRetryAfter: map[common.Address]time.Time{common.HexToAddress("0x3"): time.Now().Add(time.Hour)},
+	}
+	needs, _ = settler.needsSettling(otherHermes, cfg.BalanceThreshold, cfg.MaxFeeThreshold, cfg.MinAutoSettleAmount, cfg.MaxUnSettledAmount, channel, 0)
+	assert.True(t, needs, "a wait for one hermes must not block another")
+}
+
+// A manual settlement (ForceSettle, settle button) calls settle directly and is never held back by
+// the wait.
+func TestPromiseSettler_settleNotBlockedByWait(t *testing.T) {
+	settler := hermesPromiseSettler{
+		currentState: map[identity.Identity]settlementState{
+			mockID: {
+				registered:           true,
+				settleInProgress:     map[common.Address]struct{}{},
+				autoSettleRetryAfter: map[common.Address]time.Time{hermesID: time.Now().Add(time.Hour)},
+			},
+		},
+		transactor:          &mockTransactor{feesToReturn: registry.FeesResponse{Fee: big.NewInt(5000)}},
+		hermesCallerFactory: (&mockHermesCallerFactory{}).Get,
+		hermesURLGetter:     &mockHermesURLGetter{},
+		bc:                  &mockProviderChannelStatusProvider{calculatedFees: big.NewInt(20000)},
+	}
+
+	requests := 0
+	settleFunc := func(crypto.Promise) (string, error) {
+		requests++
+		return "", errors.New("example failure")
+	}
+	promise := crypto.Promise{Amount: big.NewInt(35000), Fee: big.NewInt(5000), R: make([]byte, 32)}
+
+	err := settler.settle(settleFunc, mockID, hermesID, promise, beneficiaryID, big.NewInt(6000), nil)
+	assert.Error(t, err)
+	assert.Equal(t, 1, requests)
+}
+
+// A settlement that is refused because another one is running is not a failed request and must not
+// start or change the wait.
+func TestPromiseSettler_settleInProgressDoesNotStartWait(t *testing.T) {
+	settler := hermesPromiseSettler{
+		currentState: map[identity.Identity]settlementState{
+			mockID: {
+				registered:       true,
+				settleInProgress: map[common.Address]struct{}{hermesID: {}},
+			},
+		},
+	}
+
+	err := settler.settle(func(crypto.Promise) (string, error) { return "", nil }, mockID, hermesID, crypto.Promise{}, beneficiaryID, nil, nil)
+	assert.Error(t, err)
+	_, waiting := settler.currentState[mockID].autoSettleRetryAfter[hermesID]
+	assert.False(t, waiting)
+}
+
+// A successful settlement clears an earlier wait, so automatic settlement works normally again.
+func TestPromiseSettler_successfulSettleClearsWait(t *testing.T) {
+	transactorFee := big.NewInt(5000)
+	expectedChannel, err := hex.DecodeString("d0bb35eb0e4a0c972f2c154f91cf676b804762bef69c7fe4cef38642c3ac7ffc")
+	assert.NoError(t, err)
+	expectedR, err := hex.DecodeString("d56e23228dc2c7d2cc2e0ee08d7d6e5be6aa196c9f95046d83fab06913d2a9c2")
+	assert.NoError(t, err)
+	var arr, r [32]byte
+	copy(arr[:], expectedChannel)
+	copy(r[:], expectedR)
+
+	provider := identity.Identity{Address: "0x92fE1c838b08dB4c072DDa805FB4292d9b76B5E7"}
+	hermes := common.HexToAddress("0x07b5fD382b5e375F202184052BeF2C50b3B1404F")
+
+	settler := hermesPromiseSettler{
+		currentState: map[identity.Identity]settlementState{
+			provider: {
+				registered:           true,
+				settleInProgress:     map[common.Address]struct{}{},
+				autoSettleRetryAfter: map[common.Address]time.Time{hermes: time.Now().Add(time.Hour)},
+			},
+		},
+		transactor: &mockTransactor{
+			idToReturn:    "123",
+			queueToReturn: registry.QueueResponse{State: "done"},
+			feesToReturn:  registry.FeesResponse{Fee: transactorFee},
+		},
+		hermesCallerFactory: (&mockHermesCallerFactory{}).Get,
+		hermesURLGetter:     &mockHermesURLGetter{},
+		bc: &mockProviderChannelStatusProvider{
+			calculatedFees:        big.NewInt(20000),
+			subCancel:             func() {},
+			promiseEventsToReturn: []bindings.HermesImplementationPromiseSettled{{ChannelId: arr, Lock: r}},
+			headerToReturn:        &types.Header{Number: big.NewInt(0)},
+		},
+		channelProvider:          &mockHermesChannelProvider{},
+		config:                   HermesPromiseSettlerConfig{SettlementCheckTimeout: time.Millisecond * 50},
+		settlementHistoryStorage: &settlementHistoryStorageMock{},
+		publisher:                &mockPublisher{publicationChan: make(chan testEvent, 10)},
+	}
+
+	promise := crypto.Promise{Fee: transactorFee, Amount: big.NewInt(35000), R: r[:]}
+	err = settler.settle(func(crypto.Promise) (string, error) { return "", nil }, provider, hermes, promise, common.Address{}, big.NewInt(6000), nil)
+	assert.NoError(t, err)
+
+	_, waiting := settler.currentState[provider].autoSettleRetryAfter[hermes]
+	assert.False(t, waiting)
+}
+
+// The wait uses the channel resync interval: never below the 15 minute floor, plus up to half the
+// interval of jitter.
+func TestPromiseSettler_autoSettleRetryDelay(t *testing.T) {
+	for _, configured := range []time.Duration{0, time.Minute, defaultChannelResyncInterval, 30 * time.Minute} {
+		interval := clampResyncInterval(configured)
+		for i := 0; i < 1000; i++ {
+			d := autoSettleRetryDelay(configured)
+			assert.GreaterOrEqual(t, d, interval)
+			assert.Less(t, d, interval+interval/2)
+		}
+	}
+}
+
+// countingSettleTransactor counts settlement requests sent to the transactor.
+type countingSettleTransactor struct {
+	*mockTransactor
+	mu    sync.Mutex
+	calls int
+}
+
+func (c *countingSettleTransactor) SettleAndRebalance(hermesID, providerID string, promise crypto.Promise) (string, error) {
+	c.mu.Lock()
+	c.calls++
+	c.mu.Unlock()
+	return c.mockTransactor.SettleAndRebalance(hermesID, providerID, promise)
+}
+
+func (c *countingSettleTransactor) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
+}
+
+// A request that was queued before an earlier settlement failed is dropped by the settlement
+// listener while the wait lasts, so nothing is sent to the transactor.
+func TestPromiseSettler_listenerSkipsQueuedRequestDuringWait(t *testing.T) {
+	settled := units.FloatEthToBigIntWei(100)
+	promise := crypto.Promise{Amount: new(big.Int).Add(settled, units.FloatEthToBigIntWei(21)), Fee: big.NewInt(5000), R: make([]byte, 32)}
+	tr := &countingSettleTransactor{mockTransactor: &mockTransactor{
+		feesToReturn: registry.FeesResponse{Fee: big.NewInt(5000)},
+		settleError:  errors.New("example failure"),
+	}}
+
+	settler := hermesPromiseSettler{
+		currentState: map[identity.Identity]settlementState{
+			mockID: {
+				registered:           true,
+				settleInProgress:     map[common.Address]struct{}{},
+				autoSettleRetryAfter: map[common.Address]time.Time{hermesID: time.Now().Add(time.Hour)},
+			},
+		},
+		transactor:              tr,
+		hermesCallerFactory:     (&mockHermesCallerFactory{}).Get,
+		hermesURLGetter:         &mockHermesURLGetter{},
+		bc:                      &mockProviderChannelStatusProvider{calculatedFees: big.NewInt(20000)},
+		addressProvider:         newMockAddressProvider(),
+		beneficiaryLocalStorage: newMockAddressStorage(),
+		channelProvider: &mockHermesChannelProvider{channelToReturn: NewHermesChannel("1", mockID, hermesID,
+			client.ProviderChannel{Stake: big.NewInt(0), Settled: settled}, HermesPromise{Promise: promise}, beneficiaryID)},
+		config:      cfg,
+		settleQueue: make(chan receivedPromise, 1),
+		stop:        make(chan struct{}),
+	}
+	settler.settleQueue <- receivedPromise{provider: mockID, hermesID: hermesID, promise: promise, beneficiary: beneficiaryID}
+
+	done := make(chan struct{})
+	go func() {
+		settler.listenForSettlementRequests()
+		close(done)
+	}()
+	assert.Eventually(t, func() bool { return len(settler.settleQueue) == 0 }, time.Second, time.Millisecond)
+	// Give a settlement started by mistake time to reach the transactor.
+	time.Sleep(100 * time.Millisecond)
+	close(settler.stop)
+	<-done
+
+	assert.Equal(t, 0, tr.count())
 }

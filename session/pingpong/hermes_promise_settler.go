@@ -406,6 +406,11 @@ func (aps *hermesPromiseSettler) listenForSettlementRequests() {
 		case <-aps.stop:
 			return
 		case p := <-aps.settleQueue:
+			// A request queued before an earlier settlement failed must not go out during the wait.
+			if aps.isWaitingAfterFailedSettle(p.provider, p.hermesID) {
+				continue
+			}
+
 			channel, found := aps.channelProvider.Get(p.promise.ChainID, p.provider, p.hermesID)
 			if !found {
 				continue
@@ -1034,12 +1039,14 @@ func (aps *hermesPromiseSettler) settle(
 	beneficiary common.Address,
 	settled *big.Int,
 	maxFee *big.Int,
-) error {
+) (err error) {
 	if aps.isSettling(provider, hermesID) {
 		return errors.New("provider already has settlement in progress")
 	}
 	aps.setSettling(provider, hermesID, true)
 	defer aps.setSettling(provider, hermesID, false)
+	// Runs before settleInProgress is cleared, so needsSettling always sees one of the two.
+	defer func() { aps.recordSettleResult(provider, hermesID, err) }()
 
 	log.Info().Msgf("Marked provider %v as requesting settlement", provider)
 
@@ -1312,6 +1319,48 @@ func (aps *hermesPromiseSettler) setSettling(id identity.Identity, hermesID comm
 	aps.currentState[id] = v
 }
 
+// recordSettleResult keeps needsSettling from starting a new automatic settlement on every incoming
+// promise after a failed settlement request. After a failure, automatic settlement for this hermes
+// waits for the same interval as the periodic channel resync (see runChannelResync): the next
+// attempt then works with a refreshed channel, and nodes that failed at the same time do not retry
+// in step. A successful settlement clears the wait. A failed manual settlement starts the wait too,
+// as it goes to the same transactor; manual settlement itself is never held back by it.
+func (aps *hermesPromiseSettler) recordSettleResult(id identity.Identity, hermesID common.Address, err error) {
+	aps.lock.Lock()
+	defer aps.lock.Unlock()
+	v := aps.currentState[id]
+
+	if err == nil {
+		delete(v.autoSettleRetryAfter, hermesID)
+		return
+	}
+
+	if v.autoSettleRetryAfter == nil {
+		v.autoSettleRetryAfter = make(map[common.Address]time.Time)
+	}
+	retryAfter := time.Now().Add(autoSettleRetryDelay(aps.config.ChannelResyncInterval))
+	v.autoSettleRetryAfter[hermesID] = retryAfter
+	aps.currentState[id] = v
+
+	log.Warn().Err(err).Msgf("Settlement for provider %v failed, next automatic settlement not before %v", id, retryAfter.Format(time.RFC3339))
+}
+
+// isWaitingAfterFailedSettle reports whether automatic settlement for this provider and hermes is
+// still waiting after a failed settlement request.
+func (aps *hermesPromiseSettler) isWaitingAfterFailedSettle(id identity.Identity, hermesID common.Address) bool {
+	aps.lock.RLock()
+	defer aps.lock.RUnlock()
+	retryAfter, ok := aps.currentState[id].autoSettleRetryAfter[hermesID]
+	return ok && time.Now().Before(retryAfter)
+}
+
+// autoSettleRetryDelay returns the wait after a failed settlement: the channel resync interval with
+// the same floor and jitter as runChannelResync.
+func autoSettleRetryDelay(interval time.Duration) time.Duration {
+	interval = clampResyncInterval(interval)
+	return interval + time.Duration(mrand.Int64N(int64(interval/2)))
+}
+
 func (aps *hermesPromiseSettler) handleNodeStart() {
 	go aps.listenForSettlementRequests()
 	go aps.runChannelResync()
@@ -1429,6 +1478,9 @@ type settlementState struct {
 	registered bool
 
 	settleInProgress map[common.Address]struct{}
+	// autoSettleRetryAfter holds, per hermes, the time before which no new automatic settlement is
+	// started after a failed settlement request.
+	autoSettleRetryAfter map[common.Address]time.Time
 }
 
 func (aps *hermesPromiseSettler) needsSettling(
@@ -1444,6 +1496,10 @@ func (aps *hermesPromiseSettler) needsSettling(
 	}
 
 	if _, ok := ss.settleInProgress[channel.HermesID]; ok {
+		return false, nil
+	}
+
+	if retryAfter, ok := ss.autoSettleRetryAfter[channel.HermesID]; ok && time.Now().Before(retryAfter) {
 		return false, nil
 	}
 
