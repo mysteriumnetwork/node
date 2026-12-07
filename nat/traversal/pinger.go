@@ -65,14 +65,21 @@ type PingConfig struct {
 	Interval            time.Duration
 	Timeout             time.Duration
 	SendConnACKInterval time.Duration
+	// ConnACKRepeats is the number of extra OK_ACK messages the consumer sends
+	// after the first one for every selected connection.
+	ConnACKRepeats int
+	// ConnACKRepeatInterval is the delay between repeated OK_ACK messages.
+	ConnACKRepeatInterval time.Duration
 }
 
 // DefaultPingConfig returns default NAT pinger config.
 func DefaultPingConfig() *PingConfig {
 	return &PingConfig{
-		Interval:            5 * time.Millisecond,
-		Timeout:             10 * time.Second,
-		SendConnACKInterval: 100 * time.Millisecond,
+		Interval:              5 * time.Millisecond,
+		Timeout:               10 * time.Second,
+		SendConnACKInterval:   100 * time.Millisecond,
+		ConnACKRepeats:        4,
+		ConnACKRepeatInterval: 20 * time.Millisecond,
 	}
 }
 
@@ -235,7 +242,7 @@ func (p *Pinger) PingProviderPeer(ctx context.Context, localIP, remoteIP string,
 	var pings []pingResponse
 	for ping := range pingsCh {
 		pings = append(pings, ping)
-		p.sendMsg(ping.conn, msgOKACK)
+		p.sendConnOKACK(ping.conn)
 		if len(pings) == n {
 			go drainPingResponses(pingsCh)
 			return sortedConns(pings), nil
@@ -262,6 +269,31 @@ func (p *Pinger) sendConnACK(ctx context.Context, conn *net.UDPConn) error {
 			p.sendMsg(conn, msgOK)
 		}
 	}
+}
+
+// sendConnOKACK confirms to the provider that the consumer uses this connection.
+// The provider waits for a single OK_ACK, while the consumer stops reading
+// handshake messages once the connection is selected, so a single lost datagram
+// would fail the whole connection setup. The confirmation is therefore repeated
+// in the background. Extra copies that arrive after the provider handed the
+// connection over are dropped by the p2p channel, as they are not valid KCP packets.
+func (p *Pinger) sendConnOKACK(conn *net.UDPConn) {
+	p.sendMsg(conn, msgOKACK)
+
+	if p.pingConfig.ConnACKRepeats <= 0 {
+		return
+	}
+
+	go func() {
+		for i := 0; i < p.pingConfig.ConnACKRepeats; i++ {
+			time.Sleep(p.pingConfig.ConnACKRepeatInterval)
+
+			if _, err := conn.Write([]byte(msgOKACK)); err != nil {
+				// Connection was closed, nobody waits for the confirmation anymore.
+				return
+			}
+		}
+	}()
 }
 
 func sortedConns(pings []pingResponse) []*net.UDPConn {
