@@ -66,7 +66,7 @@ func PackageLinuxRaspberryImage() error {
 	if err := buildMystRaspbianImage(); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 func buildMystRaspbianImage() error {

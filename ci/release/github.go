@@ -30,7 +30,6 @@ import (
 	gogithub "github.com/google/go-github/v28/github"
 	"github.com/mysteriumnetwork/go-ci/env"
 	"github.com/mysteriumnetwork/go-ci/github"
-	"github.com/mysteriumnetwork/node/ci/storage"
 	"github.com/mysteriumnetwork/node/logconfig"
 )
 
@@ -42,12 +41,9 @@ type releaseGithubOpts struct {
 	createTag  bool
 }
 
-// release releases build/package files to github
+// releaseGithub releases build/package files to github.
+// The files are expected to be downloaded from the workflow run artifacts beforehand.
 func releaseGithub(opts *releaseGithubOpts) error {
-	if err := storage.DownloadArtifacts(); err != nil {
-		return err
-	}
-
 	release, err := tagReleaseGithub(opts)
 	if err != nil {
 		return err

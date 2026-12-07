@@ -32,8 +32,6 @@ import (
 	// mage:import
 	_ "github.com/mysteriumnetwork/node/ci/release"
 	// mage:import
-	_ "github.com/mysteriumnetwork/node/ci/storage"
-	// mage:import
 	_ "github.com/mysteriumnetwork/node/localnet"
 	// mage:import
 	_ "github.com/mysteriumnetwork/node/ci/test/testinstall"

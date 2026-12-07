@@ -23,7 +23,6 @@ import (
 	"github.com/magefile/mage/sh"
 	"github.com/mysteriumnetwork/go-ci/env"
 	"github.com/mysteriumnetwork/go-ci/job"
-	"github.com/mysteriumnetwork/node/ci/storage"
 	"github.com/mysteriumnetwork/node/logconfig"
 )
 
@@ -49,10 +48,6 @@ func ReleaseAndroidSDK() error {
 	job.Precondition(func() bool {
 		return env.Bool(env.TagBuild)
 	})
-
-	if err := storage.DownloadArtifacts(); err != nil {
-		return err
-	}
 
 	artifactBaseName := fmt.Sprintf("build/package/mobile-node-%s", env.Str(env.BuildVersion))
 
@@ -102,10 +97,6 @@ func ReleaseAndroidProviderSDK() error {
 	job.Precondition(func() bool {
 		return env.Bool(env.TagBuild)
 	})
-
-	if err := storage.DownloadArtifacts(); err != nil {
-		return err
-	}
 
 	artifactBaseName := fmt.Sprintf("build/package/provider-mobile-node-%s", env.Str(env.BuildVersion))
 

@@ -14,9 +14,6 @@ env:
   GITHUB_REPO: node
   GITHUB_SNAPSHOT_REPO: node-builds
   GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-  AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-  AWS_EC2_METADATA_DISABLED: true # disable AWS region lookup
 
 jobs:
   setup-env:
@@ -72,14 +69,6 @@ jobs:
           name: env.sh
           path: env.sh
 
-      - name: Create bucket
-        if: |
-          github.ref == 'refs/heads/master' ||
-          github.ref_type == 'tag'
-        run: |
-          source env.sh
-          go run mage.go -v MakeBucket
-
   build-packages:
     runs-on: ubuntu-latest-l
     needs: [setup-env]
@@ -118,8 +107,26 @@ jobs:
           sudo gem i fpm -f
 
       - name: Build package
+        env:
+          # The Raspberry image build reads the Raspbian base image from S3; no other target touches S3.
+          AWS_ACCESS_KEY_ID: ${{ matrix.platform == 'PackageLinuxRaspberryImage' && secrets.AWS_ACCESS_KEY_ID || '' }}
+          AWS_SECRET_ACCESS_KEY: ${{ matrix.platform == 'PackageLinuxRaspberryImage' && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          AWS_EC2_METADATA_DISABLED: true # disable AWS region lookup
         run: |
           sudo -E env "PATH=$PATH" bash -lc 'source env.sh && go run mage.go -v ${{ matrix.platform }}'
+
+      - name: Upload package
+        if: |
+          github.ref == 'refs/heads/master' ||
+          github.ref_type == 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.platform }}
+          # The Raspberry image job also builds an armhf .deb as an intermediate step;
+          # PackageLinuxDebianArm owns the released one, so only the image is uploaded here.
+          path: ${{ matrix.platform == 'PackageLinuxRaspberryImage' && 'build/package/mystberry.zip' || 'build/package/' }}
+          if-no-files-found: error
+          retention-days: 7
 
   build-swagger:
     runs-on: ubuntu-latest-l
@@ -147,6 +154,17 @@ jobs:
           source env.sh
           go run mage.go -v PackageDockerSwaggerRedoc
 
+      - name: Upload swagger spec
+        if: |
+          github.ref == 'refs/heads/master' ||
+          github.ref_type == 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-swagger
+          path: tequilapi/docs/swagger.json
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     needs: [build-packages, build-swagger]
     uses: ./.github/workflows/release.yml
@@ -154,25 +172,3 @@ jobs:
     if: |
       github.ref == 'refs/heads/master' ||
       github.ref_type == 'tag'
-
-  cleanup-env:
-    runs-on: ubuntu-latest-l
-    needs: [release]
-    if: |
-      always() &&
-      (github.ref == 'refs/heads/master' || github.ref_type == 'tag')
-
-    steps:
-      - uses: actions/checkout@v4
-      - name: Setup Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: 'go.mod'
-      - uses: actions/download-artifact@v4
-        with:
-          name: env.sh
-
-      - name: Remove bucket
-        run: |
-          source env.sh
-          go run mage.go -v RemoveBucket || true # ignore if bucket was not available
