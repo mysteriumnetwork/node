@@ -29,13 +29,19 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/mysteriumnetwork/node/config"
+	"github.com/mysteriumnetwork/node/core/port"
 	qc "github.com/mysteriumnetwork/node/services/quic/quic"
 	"github.com/mysteriumnetwork/node/services/quic/streams"
 )
 
+// listenAttempts limits retries when a port from the pool gets taken
+// between the availability check and the listen call.
+const listenAttempts = 5
+
 // QuicServer represents QUIC server.
 type QuicServer struct {
-	tlsc *tls.Config
+	tlsc     *tls.Config
+	portPool port.ServicePortSupplier
 
 	listener *quic.Listener
 
@@ -44,8 +50,10 @@ type QuicServer struct {
 	transportConn     qc.Connection
 }
 
-// NewQuicServer creates new QUIC server.
-func NewQuicServer() (*QuicServer, error) {
+// NewQuicServer creates new QUIC server. The listener takes its port from portPool,
+// which is the node UDP port range (--udp.ports), so it is covered by the same firewall
+// rules as other p2p connections. With a nil portPool the OS picks a random port.
+func NewQuicServer(portPool port.ServicePortSupplier) (*QuicServer, error) {
 	key := config.GetString(config.FlagQUICKey)
 	cert := config.GetString(config.FlagQUICCert)
 
@@ -61,7 +69,8 @@ func NewQuicServer() (*QuicServer, error) {
 	}
 
 	return &QuicServer{
-		tlsc: tlsc,
+		tlsc:     tlsc,
+		portPool: portPool,
 	}, nil
 }
 
@@ -148,8 +157,8 @@ func (s *QuicServer) TransportConn(ctx context.Context) (*streams.QuicConnection
 	}
 }
 
-func (s *QuicServer) listenAndServeQUIC(ctx context.Context, tlsc *tls.Config) (err error) {
-	s.listener, err = quic.ListenAddr("", tlsc, &quic.Config{
+func (s *QuicServer) listenAndServeQUIC(ctx context.Context, tlsc *tls.Config) error {
+	listener, err := s.listen(tlsc, &quic.Config{
 		KeepAlivePeriod:       time.Second * 5,
 		MaxIdleTimeout:        time.Second * 10,
 		MaxIncomingStreams:    10000,
@@ -158,6 +167,10 @@ func (s *QuicServer) listenAndServeQUIC(ctx context.Context, tlsc *tls.Config) (
 	if err != nil {
 		return fmt.Errorf("failed to listen for quic connection %w", err)
 	}
+
+	s.mu.Lock()
+	s.listener = listener
+	s.mu.Unlock()
 
 	// Ensure listener is closed when context is cancelled
 	defer func() {
@@ -174,7 +187,8 @@ func (s *QuicServer) listenAndServeQUIC(ctx context.Context, tlsc *tls.Config) (
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
-			c, err := s.listener.Accept(ctx)
+			// Use the local reference: Close() may reset s.listener concurrently.
+			c, err := listener.Accept(ctx)
 			if err != nil {
 				s.mu.RLock()
 				listenerClosed := s.listener == nil
@@ -209,6 +223,33 @@ func (s *QuicServer) listenAndServeQUIC(ctx context.Context, tlsc *tls.Config) (
 	}
 }
 
+// listen creates the QUIC listener on a port from the port pool. The pool only checks
+// that a port is free, so another socket may take it before the listen call; such
+// ports are skipped. Without a port pool the OS picks a random port.
+func (s *QuicServer) listen(tlsc *tls.Config, conf *quic.Config) (*quic.Listener, error) {
+	if s.portPool == nil {
+		return quic.ListenAddr("", tlsc, conf)
+	}
+
+	var lastErr error
+	for i := 0; i < listenAttempts; i++ {
+		p, err := s.portPool.Acquire()
+		if err != nil {
+			return nil, fmt.Errorf("could not acquire port for QUIC listener: %w", err)
+		}
+
+		listener, err := quic.ListenAddr(fmt.Sprintf(":%d", p.Num()), tlsc, conf)
+		if err == nil {
+			return listener, nil
+		}
+
+		log.Debug().Err(err).Msgf("Could not listen for QUIC on port %d, trying another one", p.Num())
+		lastErr = err
+	}
+
+	return nil, fmt.Errorf("no free port for QUIC listener after %d attempts: %w", listenAttempts, lastErr)
+}
+
 // WaitForListenPort waits for listen port.
 func (s *QuicServer) WaitForListenPort(ctx context.Context) (string, error) {
 	for {
@@ -216,8 +257,12 @@ func (s *QuicServer) WaitForListenPort(ctx context.Context) (string, error) {
 		case <-ctx.Done():
 			return "", ctx.Err()
 		default:
-			if s.listener != nil {
-				_, port, err := net.SplitHostPort(s.listener.Addr().String())
+			s.mu.RLock()
+			listener := s.listener
+			s.mu.RUnlock()
+
+			if listener != nil {
+				_, port, err := net.SplitHostPort(listener.Addr().String())
 				if err != nil {
 					return "", fmt.Errorf("failed to split host port: %w", err)
 				}
