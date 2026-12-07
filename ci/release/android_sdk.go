@@ -19,11 +19,11 @@ package release
 
 import (
 	"fmt"
+	"path/filepath"
 
 	"github.com/magefile/mage/sh"
 	"github.com/mysteriumnetwork/go-ci/env"
 	"github.com/mysteriumnetwork/go-ci/job"
-	"github.com/mysteriumnetwork/node/ci/storage"
 	"github.com/mysteriumnetwork/node/logconfig"
 )
 
@@ -50,11 +50,11 @@ func ReleaseAndroidSDK() error {
 		return env.Bool(env.TagBuild)
 	})
 
-	if err := storage.DownloadArtifacts(); err != nil {
+	baseName := fmt.Sprintf("mobile-node-%s", env.Str(env.BuildVersion))
+	if err := ensureFiles(packageDir, androidSDKFiles(baseName)); err != nil {
 		return err
 	}
-
-	artifactBaseName := fmt.Sprintf("build/package/mobile-node-%s", env.Str(env.BuildVersion))
+	artifactBaseName := filepath.Join(packageDir, baseName)
 
 	// Deploy AAR (android archive)
 	if err := sh.RunWithV(map[string]string{
@@ -103,11 +103,11 @@ func ReleaseAndroidProviderSDK() error {
 		return env.Bool(env.TagBuild)
 	})
 
-	if err := storage.DownloadArtifacts(); err != nil {
+	baseName := fmt.Sprintf("provider-mobile-node-%s", env.Str(env.BuildVersion))
+	if err := ensureFiles(packageDir, androidSDKFiles(baseName)); err != nil {
 		return err
 	}
-
-	artifactBaseName := fmt.Sprintf("build/package/provider-mobile-node-%s", env.Str(env.BuildVersion))
+	artifactBaseName := filepath.Join(packageDir, baseName)
 
 	// Deploy AAR (android archive)
 	if err := sh.RunWithV(map[string]string{

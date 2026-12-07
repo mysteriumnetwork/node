@@ -32,7 +32,6 @@ import (
 	"github.com/mysteriumnetwork/go-ci/env"
 	"github.com/mysteriumnetwork/go-ci/job"
 	"github.com/mysteriumnetwork/node/ci/deb"
-	"github.com/mysteriumnetwork/node/ci/storage"
 	"github.com/mysteriumnetwork/node/logconfig"
 )
 
@@ -42,7 +41,7 @@ func PackageLinuxAmd64() error {
 	if err := packageStandalone("build/myst/myst_linux_amd64", "linux", "amd64", nil); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 // PackageLinuxArm builds and stores linux arm package
@@ -51,7 +50,7 @@ func PackageLinuxArm() error {
 	if err := packageStandalone("build/myst/myst_linux_arm", "linux", "arm", nil); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 // PackageLinuxArmv6l builds and stores linux armv6 package
@@ -63,7 +62,7 @@ func PackageLinuxArmv6l() error {
 	if err := packageStandalone("build/myst/myst_linux_armv6l", "linux", "arm", extraEnv); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 // PackageLinuxDebianAmd64 builds and stores debian amd64 package
@@ -82,7 +81,7 @@ func PackageLinuxDebianAmd64() error {
 	if err := packageDebian("build/myst/myst", "amd64"); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 // PackageLinuxDebianArm builds and stores debian armv7l+ package
@@ -101,7 +100,7 @@ func PackageLinuxDebianArm() error {
 	if err := packageDebian("build/myst/myst", "armhf"); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 // PackageLinuxDebianArmv6l builds and stores debian armv6l package
@@ -121,7 +120,7 @@ func PackageLinuxDebianArmv6l() error {
 	if err := packageDebian("build/myst/myst", "armv6l"); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 // PackageLinuxDebianArm64 builds and stores debian arm64 package
@@ -140,7 +139,7 @@ func PackageLinuxDebianArm64() error {
 	if err := packageDebian("build/myst/myst", "arm64"); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 // PackageMacOSAmd64 builds and stores macOS amd64 package
@@ -149,7 +148,7 @@ func PackageMacOSAmd64() error {
 	if err := packageStandalone("build/myst/myst_darwin_amd64", "darwin", "amd64", nil); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 // PackageMacOSArm64 builds and stores macOS arm64 package
@@ -158,7 +157,7 @@ func PackageMacOSArm64() error {
 	if err := packageStandalone("build/myst/myst_darwin_arm64", "darwin", "arm64", nil); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 // PackageWindowsAmd64 builds and stores Windows amd64 package
@@ -167,7 +166,7 @@ func PackageWindowsAmd64() error {
 	if err := packageStandalone("build/myst/myst_windows_amd64.exe", "windows", "amd64", nil); err != nil {
 		return err
 	}
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 // PackageAndroid builds and stores Android package
@@ -210,7 +209,7 @@ func PackageAndroid() error {
 		return err
 	}
 
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 // PackageAndroidProvider builds and stores Android Provider package
@@ -253,7 +252,7 @@ func PackageAndroidProvider() error {
 		return err
 	}
 
-	return env.IfRelease(storage.UploadArtifacts)
+	return nil
 }
 
 func binFmtSupport() error {
@@ -340,15 +339,7 @@ func PackageDockerAlpine() error {
 // PackageDockerSwaggerRedoc builds and stores docker swagger redoc image
 func PackageDockerSwaggerRedoc() error {
 	logconfig.Bootstrap()
-
-	err := BuildMystDocumentationImage([]string{"tequilapi"}, false)
-	if err != nil {
-		return err
-	}
-
-	return env.IfRelease(func() error {
-		return storage.UploadSingleArtifact("tequilapi/docs/swagger.json")
-	})
+	return BuildMystDocumentationImage([]string{"tequilapi"}, false)
 }
 
 func goInstall(pkg string) error {

@@ -1,7 +1,7 @@
 # Mysterium Node - decentralized VPN built on blockchain
 
 [![Go Report Card](https://goreportcard.com/badge/github.com/mysteriumnetwork/node)](https://goreportcard.com/report/github.com/mysteriumnetwork/node)
-[![pipeline status](https://gitlab.com/mysteriumnetwork/node/badges/master/pipeline.svg)](https://gitlab.com/mysteriumnetwork/node/pipelines)
+[![Build packages](https://github.com/mysteriumnetwork/node/actions/workflows/build-packages.yml/badge.svg?branch=master)](https://github.com/mysteriumnetwork/node/actions/workflows/build-packages.yml)
 [![codecov](https://codecov.io/gh/mysteriumnetwork/node/branch/master/graph/badge.svg)](https://codecov.io/gh/mysteriumnetwork/node)
 [![GoDoc](https://godoc.org/github.com/mysteriumnetwork/node?status.svg)](http://godoc.org/github.com/mysteriumnetwork/node)
 
@@ -108,7 +108,7 @@ For possible issues while running a node refer to our [Troubleshooting guides](h
 ## Built With
 
 * [go](https://golang.org/) - The Go Programming Language
-* [gitlab](https://docs.gitlab.com/ce/ci/) - GitLab CI/CD
+* [github actions](https://docs.github.com/en/actions) - GitHub CI/CD
 * [docker](https://www.docker.com/what-docker) - Containerize applications
 * [openvpn](https://openvpn.net) - Solid VPN solution
 * [wireguard](https://www.wireguard.com/) - Extremely simple yet fast and modern VPN
