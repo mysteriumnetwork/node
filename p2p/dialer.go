@@ -119,7 +119,9 @@ func (m *dialer) Dial(ctx context.Context, consumerID, providerID identity.Ident
 
 	var quicServer *server.QuicServer
 	if serviceType == "quic_scraping" {
-		quicServer, err = server.NewQuicServer()
+		// Take the listener port from the UDP port pool (--udp.ports), the range opened
+		// for p2p traffic, instead of the kernel ephemeral range.
+		quicServer, err = server.NewQuicServer(m.portPool)
 		if err != nil {
 			return nil, fmt.Errorf("could not create QUIC server: %w", err)
 		}

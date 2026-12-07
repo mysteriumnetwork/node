@@ -133,6 +133,66 @@ func TestPinger_PingConsumerPeer_Timeout(t *testing.T) {
 	assert.Equal(t, ErrTooFew, err)
 }
 
+func TestPinger_PingProviderPeer_RepeatsConnACK(t *testing.T) {
+	const repeats = 3
+
+	consumer := newPinger(&PingConfig{
+		Interval:              5 * time.Millisecond,
+		Timeout:               5 * time.Second,
+		ConnACKRepeats:        repeats,
+		ConnACKRepeatInterval: 5 * time.Millisecond,
+	})
+
+	ports, err := port.NewFixedRangePool(port.Range{Start: 10000, End: 60000}).AcquireMultiple(2)
+	require.NoError(t, err)
+	providerPort, consumerPort := ports[0].Num(), ports[1].Num()
+
+	provider, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: providerPort})
+	require.NoError(t, err)
+	defer provider.Close()
+
+	consumerConns := make(chan []*net.UDPConn, 1)
+	go func() {
+		conns, err := consumer.PingProviderPeer(context.Background(), "", "127.0.0.1", []int{consumerPort}, []int{providerPort}, 128, 1)
+		assert.NoError(t, err)
+		consumerConns <- conns
+	}()
+
+	// Act as a provider: keep sending OK until the consumer confirms the connection,
+	// then count every OK_ACK copy the consumer sends.
+	var consumerAddr *net.UDPAddr
+	var acks int
+	buf := make([]byte, bufferLen)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		require.NoError(t, provider.SetReadDeadline(time.Now().Add(10*time.Millisecond)))
+		n, addr, err := provider.ReadFromUDP(buf)
+		if err != nil {
+			if acks > 0 {
+				// No more copies within the read window after the last one.
+				break
+			}
+			if consumerAddr != nil {
+				_, _ = provider.WriteToUDP([]byte(msgOK), consumerAddr)
+			}
+			continue
+		}
+
+		consumerAddr = addr
+		if string(buf[:n]) == msgOKACK {
+			acks++
+		} else if acks == 0 {
+			_, _ = provider.WriteToUDP([]byte(msgOK), consumerAddr)
+		}
+	}
+
+	conns := <-consumerConns
+	require.Len(t, conns, 1)
+	defer conns[0].Close()
+
+	assert.Equal(t, 1+repeats, acks)
+}
+
 func newPinger(config *PingConfig) NATPinger {
 	return NewPinger(config, &mockPublisher{})
 }

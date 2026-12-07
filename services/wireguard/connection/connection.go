@@ -143,6 +143,10 @@ func (c *Connection) start(ctx context.Context, start startConn, options connect
 		log.Warn().Msg("Could not determine provider tunnel IP")
 	}
 
+	if options.ProviderNATConn != nil {
+		config.Provider.Endpoint = providerEndpoint(config.Provider.Endpoint, options.ProviderNATConn.RemoteAddr().(*net.UDPAddr))
+	}
+
 	var removeAllowedIPRule firewall.OutgoingRuleRemove
 	removeAllowedIPRule, err = firewall.AllowIPAccess(config.Provider.Endpoint.IP.String())
 	if err != nil {
@@ -161,7 +165,6 @@ func (c *Connection) start(ctx context.Context, start startConn, options connect
 	if options.ProviderNATConn != nil {
 		options.ProviderNATConn.Close()
 		config.LocalPort = options.ProviderNATConn.LocalAddr().(*net.UDPAddr).Port
-		config.Provider.Endpoint.Port = options.ProviderNATConn.RemoteAddr().(*net.UDPAddr).Port
 	}
 
 	var dnsIPs []string
@@ -201,6 +204,21 @@ func (c *Connection) start(ctx context.Context, start startConn, options connect
 
 	c.sendState(connectionstate.Connected)
 	return nil
+}
+
+// providerEndpoint returns the provider address WireGuard should send handshakes to.
+// The p2p service connection was established by NAT hole punching, so its remote
+// address is the provider address actually reachable from this host. It can differ
+// from the address reported by the provider, e.g. behind multi-WAN routers or CGNAT
+// pools that use another public IP for this destination. A loopback remote address
+// means both peers reported the same public IP, so the reported IP is kept then.
+func providerEndpoint(reported net.UDPAddr, punched *net.UDPAddr) net.UDPAddr {
+	if punched.IP == nil || punched.IP.IsUnspecified() || punched.IP.IsLoopback() {
+		reported.Port = punched.Port
+		return reported
+	}
+
+	return net.UDPAddr{IP: punched.IP, Port: punched.Port, Zone: punched.Zone}
 }
 
 func (c *Connection) startConn(conf wgcfg.DeviceConfig) (wg.ConnectionEndpoint, error) {
