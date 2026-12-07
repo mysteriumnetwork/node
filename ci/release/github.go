@@ -44,18 +44,23 @@ type releaseGithubOpts struct {
 // releaseGithub releases build/package files to github.
 // The files are expected to be downloaded from the workflow run artifacts beforehand.
 func releaseGithub(opts *releaseGithubOpts) error {
+	// Check before tagging, so a partial artifact set fails the job instead of publishing an incomplete release.
+	if err := ensureFiles(packageDir, expectedPackages(env.Str(env.BuildVersion))); err != nil {
+		return err
+	}
+
 	release, err := tagReleaseGithub(opts)
 	if err != nil {
 		return err
 	}
 
-	artifactFilenames, err := os.ReadDir("build/package")
+	artifactFilenames, err := os.ReadDir(packageDir)
 	if err != nil {
 		return err
 	}
 
 	for _, f := range artifactFilenames {
-		p := path.Join("build/package", f.Name())
+		p := path.Join(packageDir, f.Name())
 		err := release.UploadAsset(p)
 		var githubErr *gogithub.ErrorResponse
 		if errors.As(err, &githubErr) && len(githubErr.Errors) == 1 && githubErr.Errors[0].Code == "already_exists" {
