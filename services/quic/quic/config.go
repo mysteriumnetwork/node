@@ -17,7 +17,12 @@
 
 package quic
 
-import "time"
+import (
+	"net"
+	"net/url"
+	"strconv"
+	"time"
+)
 
 const (
 	// KeepAlivePeriod is how often an idle peer pings. quic-go caps it at half of the
@@ -34,4 +39,36 @@ const (
 	ProtocolCommunication = "myst-communication"
 	// ProtocolTransport is the ALPN of the connection carrying the service traffic.
 	ProtocolTransport = "myst-transport"
+	// ProtocolSession is the ALPN of one connection carrying both the p2p channel and
+	// the service traffic of a session, on a consumer port shared by all sessions.
+	ProtocolSession = "myst-session"
 )
+
+const sessionURLScheme = "myst-session"
+
+// SessionURL is the address a provider dials to join a session on the consumer's
+// shared QUIC port. The token names the session on that port.
+func SessionURL(host string, port int, token string) string {
+	u := url.URL{
+		Scheme: sessionURLScheme,
+		User:   url.User(token),
+		Host:   net.JoinHostPort(host, strconv.Itoa(port)),
+	}
+	return u.String()
+}
+
+// ParseSessionURL returns the address and session token of a URL made by SessionURL.
+// It reports false for the plain host:port addresses of per-session consumer ports.
+func ParseSessionURL(s string) (addr, token string, ok bool) {
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != sessionURLScheme || u.User == nil || u.Host == "" {
+		return "", "", false
+	}
+
+	token = u.User.Username()
+	if token == "" {
+		return "", "", false
+	}
+
+	return u.Host, token, true
+}
