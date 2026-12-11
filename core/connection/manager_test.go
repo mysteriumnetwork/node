@@ -502,6 +502,17 @@ func (tc *testContext) Test_ManagerPublishesEvents() {
 		tc.Assert().Truef(published, "expected publish event to %s", v)
 	}
 
+	// Statistics also go to the connection's own topic, for subscribers of one connection.
+	ownTopic := connectionstate.AppTopicConnectionStatisticsOf(tc.connManager.UUID())
+	var ownPublished bool
+	for _, h := range history {
+		if h.Topic == ownTopic {
+			ownPublished = true
+			tc.Assert().Equal(tc.connManager.UUID(), h.Event.(connectionstate.AppEventConnectionStatistics).UUID)
+		}
+	}
+	tc.Assert().Truef(ownPublished, "expected publish event to %s", ownTopic)
+
 	// Check received events data.
 	for _, v := range history {
 		if v.Topic == connectionstate.AppTopicConnectionStatistics {

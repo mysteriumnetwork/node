@@ -38,6 +38,14 @@ const (
 	AppTopicConnectionSession = "Session"
 )
 
+// AppTopicConnectionStatisticsOf is the topic carrying only the statistics of the
+// connection with the given UUID. A node running many connections publishes every
+// connection's statistics to AppTopicConnectionStatistics, so a subscriber that only
+// needs its own connection should use this topic instead.
+func AppTopicConnectionStatisticsOf(connectionUUID string) string {
+	return AppTopicConnectionStatistics + ":" + connectionUUID
+}
+
 // AppEventConnectionState is the struct we'll emit on a AppEventConnectionState topic event
 type AppEventConnectionState struct {
 	UUID        string
