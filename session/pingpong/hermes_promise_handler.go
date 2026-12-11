@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 	"github.com/mysteriumnetwork/node/config"
 	"github.com/mysteriumnetwork/node/core/node/event"
 	"github.com/mysteriumnetwork/node/eventbus"
@@ -57,6 +58,7 @@ type HermesHTTPRequester interface {
 	GetConsumerData(chainID int64, id string, cacheTime time.Duration) (HermesUserInfo, error)
 	GetProviderData(chainID int64, id string) (HermesUserInfo, error)
 	SyncProviderPromise(promise crypto.Promise, signer identity.Signer) error
+	RefreshLatestProviderPromise(chainID int64, id string, hashlock, recoveryData []byte, signer identity.Signer) (crypto.Promise, error)
 }
 
 type encryption interface {
@@ -87,6 +89,9 @@ type HermesPromiseHandler struct {
 	stopOnce       sync.Once
 	startOnce      sync.Once
 	transactorFees map[int64]registry.FeesResponse
+
+	refreshLock sync.Mutex
+	lastRefresh map[string]time.Time // last promise refresh after a failed R recovery, by provider and hermes
 }
 
 // NewHermesPromiseHandler returns a new instance of hermes promise handler.
@@ -415,6 +420,19 @@ func (aph *HermesPromiseHandler) revealR(hermesPromise HermesPromise) error {
 var errRrecovered = errors.New("R recovered")
 var errPreviuosPromise = errors.New("action cannot be performed as previuos promise is invalid")
 
+// errRecoveryDataUnusable means hermes returned R recovery data that this node
+// cannot turn back into R, for example data that was not encrypted with this
+// identity's key. Retrying will never succeed.
+var errRecoveryDataUnusable = stdErr.New("R recovery data is unusable")
+
+// errPromiseRefreshTooSoon means the latest promise was already refreshed for
+// this provider and hermes within promiseRefreshCooldown.
+var errPromiseRefreshTooSoon = stdErr.New("latest promise was refreshed recently")
+
+// promiseRefreshCooldown limits how often a provider refreshes its latest
+// promise after failed R recoveries, so a broken state cannot flood hermes.
+var promiseRefreshCooldown = 10 * time.Minute
+
 func (aph *HermesPromiseHandler) handleHermesError(err error, providerID identity.Identity, chainID int64, hermesID common.Address) error {
 	if err == nil {
 		return nil
@@ -428,9 +446,24 @@ func (aph *HermesPromiseHandler) handleHermesError(err error, providerID identit
 			return errors.New("could not cast errNeedsRecovery to hermesError")
 		}
 		recoveryErr := aph.recoverR(aer, providerID, chainID, hermesID)
-		if recoveryErr != nil {
+		if recoveryErr == nil {
+			return errRrecovered
+		}
+		if !stdErr.Is(recoveryErr, errRecoveryDataUnusable) {
 			return recoveryErr
 		}
+
+		// Hermes holds an unrevealed latest promise whose R this node can never
+		// recover, so every promise request would fail and every paid session
+		// would end. Re-issue the latest promise under a hashlock we know the R
+		// for, reveal it, and let the caller retry.
+		log.Warn().Err(recoveryErr).Str("provider", providerID.Address).Str("hermes", hermesID.Hex()).
+			Msg("R recovery data from hermes is unusable, refreshing the latest promise with a new R")
+		if refreshErr := aph.refreshUnrecoverablePromise(providerID, chainID, hermesID); refreshErr != nil {
+			return fmt.Errorf("could not refresh the latest promise after a failed R recovery: %w", stdErr.Join(refreshErr, recoveryErr))
+		}
+		log.Info().Str("provider", providerID.Address).Str("hermes", hermesID.Hex()).
+			Msg("Latest promise refreshed and revealed after a failed R recovery")
 		return errRrecovered
 	case stdErr.Is(err, ErrHermesNoPreviousPromise):
 		log.Info().Msg("no previous promise on hermes, will mark R as revealed")
@@ -444,18 +477,21 @@ func (aph *HermesPromiseHandler) recoverR(aerr hermesError, providerID identity.
 	log.Info().Msg("Recovering R...")
 	decoded, err := hex.DecodeString(aerr.Data())
 	if err != nil {
-		return fmt.Errorf("could not decode R recovery details: %w", err)
+		return fmt.Errorf("could not decode R recovery details: %w: %w", errRecoveryDataUnusable, err)
 	}
 
 	decrypted, err := aph.deps.Encryption.Decrypt(providerID.ToCommonAddress(), decoded)
 	if err != nil {
-		return fmt.Errorf("could not decrypt R details: %w", err)
+		return fmt.Errorf("could not decrypt R details: %w: %w", errRecoveryDataUnusable, err)
 	}
 
 	res := rRecoveryDetails{}
 	err = json.Unmarshal(decrypted, &res)
 	if err != nil {
-		return fmt.Errorf("could not unmarshal R details: %w", err)
+		return fmt.Errorf("could not unmarshal R details: %w: %w", errRecoveryDataUnusable, err)
+	}
+	if res.R == "" {
+		return fmt.Errorf("R recovery details contain no R: %w", errRecoveryDataUnusable)
 	}
 
 	log.Info().Msg("R recovered, will reveal...")
@@ -471,4 +507,96 @@ func (aph *HermesPromiseHandler) recoverR(aerr hermesError, providerID identity.
 
 	log.Info().Msg("R recovered successfully")
 	return nil
+}
+
+// refreshUnrecoverablePromise asks hermes to re-issue the provider's latest
+// promise under a new hashlock whose R this node generates and keeps, stores
+// it, and reveals the R. Hermes keeps the promised amount, so no earnings are
+// lost; only the R that nobody can reveal is replaced.
+func (aph *HermesPromiseHandler) refreshUnrecoverablePromise(providerID identity.Identity, chainID int64, hermesID common.Address) error {
+	if !aph.allowPromiseRefresh(providerID, hermesID) {
+		return errPromiseRefreshTooSoon
+	}
+
+	hermesCaller, err := aph.getHermesCaller(chainID, hermesID)
+	if err != nil {
+		return fmt.Errorf("could not get hermes caller: %w", err)
+	}
+
+	r, err := crypto.GenerateR()
+	if err != nil {
+		return fmt.Errorf("could not generate R: %w", err)
+	}
+	details := rRecoveryDetails{
+		R:           hex.EncodeToString(r),
+		AgreementID: big.NewInt(0),
+	}
+	plain, err := json.Marshal(details)
+	if err != nil {
+		return fmt.Errorf("could not marshal R recovery details: %w", err)
+	}
+	encrypted, err := aph.deps.Encryption.Encrypt(providerID.ToCommonAddress(), plain)
+	if err != nil {
+		return fmt.Errorf("could not encrypt R: %w", err)
+	}
+	if aph.deps.Signer == nil {
+		return stdErr.New("no signer to refresh the latest promise")
+	}
+
+	promise, err := hermesCaller.RefreshLatestProviderPromise(chainID, providerID.Address, ethcrypto.Keccak256(r), encrypted, aph.deps.Signer(providerID))
+	if err != nil {
+		return fmt.Errorf("could not refresh the latest promise: %w", err)
+	}
+
+	hermesPromise := HermesPromise{
+		ChannelID:   aph.normalizeChannelID(promise.ChannelID),
+		Identity:    providerID,
+		HermesID:    hermesID,
+		Promise:     promise,
+		R:           details.R,
+		AgreementID: details.AgreementID,
+	}
+	if err := aph.storePromise(hermesPromise); err != nil {
+		return err
+	}
+	if aph.deps.EventBus != nil {
+		aph.deps.EventBus.Publish(pinge.AppTopicHermesPromise, pinge.AppEventHermesPromise{
+			Promise:    promise,
+			HermesID:   hermesID,
+			ProviderID: providerID,
+		})
+	}
+
+	if err := hermesCaller.RevealR(hermesPromise.R, providerID.Address, hermesPromise.AgreementID); err != nil {
+		return fmt.Errorf("could not reveal R of the refreshed promise: %w", err)
+	}
+	hermesPromise.Revealed = true
+	return aph.storePromise(hermesPromise)
+}
+
+func (aph *HermesPromiseHandler) storePromise(hermesPromise HermesPromise) error {
+	if aph.deps.HermesPromiseStorage == nil {
+		return nil
+	}
+	if err := aph.deps.HermesPromiseStorage.Store(hermesPromise); err != nil && !stdErr.Is(err, ErrAttemptToOverwrite) {
+		return fmt.Errorf("could not store hermes promise: %w", err)
+	}
+	return nil
+}
+
+// allowPromiseRefresh reports whether the latest promise of the provider at
+// hermes may be refreshed now, and records the attempt if so.
+func (aph *HermesPromiseHandler) allowPromiseRefresh(providerID identity.Identity, hermesID common.Address) bool {
+	aph.refreshLock.Lock()
+	defer aph.refreshLock.Unlock()
+
+	if aph.lastRefresh == nil {
+		aph.lastRefresh = make(map[string]time.Time)
+	}
+	key := providerID.Address + "/" + hermesID.Hex()
+	if last, ok := aph.lastRefresh[key]; ok && time.Since(last) < promiseRefreshCooldown {
+		return false
+	}
+	aph.lastRefresh[key] = time.Now()
+	return true
 }
