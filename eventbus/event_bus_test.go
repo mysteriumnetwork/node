@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -102,4 +103,12 @@ func Test_simplifiedEventBus_Publish_DataRace(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func Test_levelFor_ScopedTopicLogsLikeItsBase(t *testing.T) {
+	assert.Equal(t, zerolog.Disabled, levelFor("Statistics"))
+	assert.Equal(t, zerolog.Disabled, levelFor("Statistics:6d486031-72fd-4758-b7f9-ec1321f40a0b"))
+	assert.Equal(t, zerolog.TraceLevel, levelFor("State change:scope"))
+	assert.Equal(t, zerolog.DebugLevel, levelFor("config:shaper"))
+	assert.Equal(t, zerolog.DebugLevel, levelFor("connection_events"))
 }

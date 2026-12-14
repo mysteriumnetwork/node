@@ -163,7 +163,7 @@ func (l *SessionListener) acceptLoop() {
 func (l *SessionListener) route(conn *quic.Conn) {
 	token, err := readToken(conn)
 	if err != nil {
-		log.Debug().Err(err).Msgf("QUIC connection from %s did not name a session", conn.RemoteAddr())
+		log.Debug().Err(err).Msg("QUIC connection did not name a session")
 		_ = conn.CloseWithError(errCodeNoSession, "no session token")
 		return
 	}
@@ -175,7 +175,7 @@ func (l *SessionListener) route(conn *quic.Conn) {
 	l.mu.Unlock()
 
 	if !ok {
-		log.Debug().Msgf("QUIC connection from %s named an unknown session", conn.RemoteAddr())
+		log.Debug().Msg("QUIC connection named an unknown session")
 		_ = conn.CloseWithError(errCodeNoSession, "unknown session")
 		return
 	}
