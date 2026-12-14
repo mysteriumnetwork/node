@@ -64,7 +64,7 @@ func NewQuicServer(portPool port.ServicePortSupplier) (*QuicServer, error) {
 
 	tlsc := &tls.Config{
 		Certificates: []tls.Certificate{tlsCert},
-		NextProtos:   []string{"myst-communication", "myst-transport"},
+		NextProtos:   []string{qc.ProtocolCommunication, qc.ProtocolTransport},
 		MinVersion:   tls.VersionTLS13,
 	}
 
@@ -159,8 +159,8 @@ func (s *QuicServer) TransportConn(ctx context.Context) (*streams.QuicConnection
 
 func (s *QuicServer) listenAndServeQUIC(ctx context.Context, tlsc *tls.Config) error {
 	listener, err := s.listen(tlsc, &quic.Config{
-		KeepAlivePeriod:       time.Second * 5,
-		MaxIdleTimeout:        time.Second * 10,
+		KeepAlivePeriod:       qc.KeepAlivePeriod,
+		MaxIdleTimeout:        qc.MaxIdleTimeout,
 		MaxIncomingStreams:    10000,
 		MaxIncomingUniStreams: 10000,
 	})
@@ -203,14 +203,14 @@ func (s *QuicServer) listenAndServeQUIC(ctx context.Context, tlsc *tls.Config) e
 
 			s.mu.Lock()
 			switch c.ConnectionState().TLS.NegotiatedProtocol {
-			case "myst-communication":
+			case qc.ProtocolCommunication:
 				log.Info().Msg("Setting communication connection")
 				if s.communicationConn != nil {
 					log.Warn().Msg("Closing old communication connection before replacing")
 					s.communicationConn.CloseWithError(0, "replaced by new connection")
 				}
 				s.communicationConn = c
-			case "myst-transport":
+			case qc.ProtocolTransport:
 				log.Info().Msg("Setting transport connection")
 				if s.transportConn != nil {
 					log.Warn().Msg("Closing old transport connection before replacing")
@@ -223,17 +223,21 @@ func (s *QuicServer) listenAndServeQUIC(ctx context.Context, tlsc *tls.Config) e
 	}
 }
 
-// listen creates the QUIC listener on a port from the port pool. The pool only checks
+func (s *QuicServer) listen(tlsc *tls.Config, conf *quic.Config) (*quic.Listener, error) {
+	return listenOnPool(s.portPool, tlsc, conf)
+}
+
+// listenOnPool creates a QUIC listener on a port from the port pool. The pool only checks
 // that a port is free, so another socket may take it before the listen call; such
 // ports are skipped. Without a port pool the OS picks a random port.
-func (s *QuicServer) listen(tlsc *tls.Config, conf *quic.Config) (*quic.Listener, error) {
-	if s.portPool == nil {
+func listenOnPool(portPool port.ServicePortSupplier, tlsc *tls.Config, conf *quic.Config) (*quic.Listener, error) {
+	if portPool == nil {
 		return quic.ListenAddr("", tlsc, conf)
 	}
 
 	var lastErr error
 	for i := 0; i < listenAttempts; i++ {
-		p, err := s.portPool.Acquire()
+		p, err := portPool.Acquire()
 		if err != nil {
 			return nil, fmt.Errorf("could not acquire port for QUIC listener: %w", err)
 		}

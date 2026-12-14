@@ -30,7 +30,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/mysteriumnetwork/node/communication/nats"
-	node_config "github.com/mysteriumnetwork/node/config"
 	"github.com/mysteriumnetwork/node/core/ip"
 	"github.com/mysteriumnetwork/node/core/port"
 	"github.com/mysteriumnetwork/node/eventbus"
@@ -68,6 +67,9 @@ func NewDialer(broker brokerConnector, signer identity.SignerFactory, verifierFa
 
 // dialer implements Dialer interface.
 type dialer struct {
+	quicSessionsMu sync.Mutex
+	quicSessions   *server.SessionListener
+
 	portPool        port.ServicePortSupplier
 	broker          brokerConnector
 	consumerPinger  natConsumerPinger
@@ -117,25 +119,12 @@ func (m *dialer) Dial(ctx context.Context, consumerID, providerID identity.Ident
 		}
 	}
 
-	var quicServer *server.QuicServer
+	var quicSession quicSessionServer
 	if serviceType == "quic_scraping" {
-		// Take the listener port from the UDP port pool (--udp.ports), the range opened
-		// for p2p traffic, instead of the kernel ephemeral range.
-		quicServer, err = server.NewQuicServer(m.portPool)
+		quicSession, config.peerURL, err = m.startQUICSession(ctx, config.compatibility)
 		if err != nil {
-			return nil, fmt.Errorf("could not create QUIC server: %w", err)
+			return nil, err
 		}
-
-		go quicServer.Start(ctx)
-
-		port, err := quicServer.WaitForListenPort(ctx)
-		if err != nil {
-			quicServer.Close()
-			return nil, fmt.Errorf("could not wait for listen addr: %w", err)
-		}
-
-		config.peerURL = net.JoinHostPort(node_config.GetString(node_config.FlagQUICDomain), port)
-		log.Info().Msgf("Consumer expecting provider at %s", config.peerURL)
 	} else {
 		if _, err := firewall.AllowIPAccess(config.peerPublicIP); err != nil {
 			return nil, fmt.Errorf("could not add peer IP firewall rule: %w", err)
@@ -152,22 +141,22 @@ func (m *dialer) Dial(ctx context.Context, consumerID, providerID identity.Ident
 	// Finally send consumer encrypted and signed connect config in ack message.
 	err = m.ackConfigExchange(config, ctx, brokerConn, providerID, serviceType, consumerID)
 	if err != nil {
-		if quicServer != nil {
-			quicServer.Close()
+		if quicSession != nil {
+			quicSession.Close()
 		}
 		return nil, fmt.Errorf("could not ack config: %w", err)
 	}
 
 	dial := m.dialPinger
-	if len(config.peerURL) > 0 {
-		dial = m.dialQUIC(quicServer)
+	if quicSession != nil {
+		dial = m.dialQUIC(quicSession)
 	} else if len(config.peerPorts) == requiredConnCount {
 		dial = m.dialDirect
 	}
 	conn1, conn2, err := dial(ctx, providerID, config)
 	if err != nil {
-		if quicServer != nil {
-			quicServer.Close()
+		if quicSession != nil {
+			quicSession.Close()
 		}
 		return nil, fmt.Errorf("could not dial p2p channel: %w", err)
 	}
@@ -178,8 +167,8 @@ func (m *dialer) Dial(ctx context.Context, consumerID, providerID identity.Ident
 	case <-peerReady:
 		log.Debug().Msg("Received handlers ready message from provider")
 	case <-ctx.Done():
-		if quicServer != nil {
-			quicServer.Close()
+		if quicSession != nil {
+			quicSession.Close()
 		}
 		return nil, fmt.Errorf("timeout while performing configuration exchange: %w", ctx.Err())
 	}
@@ -188,8 +177,8 @@ func (m *dialer) Dial(ctx context.Context, consumerID, providerID identity.Ident
 	if serviceType == "quic_scraping" {
 		channel = newChannelQuic(conn1, providerID, config.compatibility)
 		channel.setUpnpPortsRelease(func() {
-			if err := quicServer.Close(); err != nil {
-				log.Error().Err(err).Msg("Failed to close QUIC server")
+			if err := quicSession.Close(); err != nil {
+				log.Error().Err(err).Msg("Failed to close QUIC session")
 			}
 		})
 	} else {
@@ -375,18 +364,9 @@ func (m *dialer) dialDirect(ctx context.Context, providerID identity.Identity, c
 	return conn1, conn2, err
 }
 
-func (m *dialer) dialQUIC(quicServer *server.QuicServer) func(ctx context.Context, providerID identity.Identity, config *p2pConnectConfig) (ServiceConn, ServiceConn, error) {
+func (m *dialer) dialQUIC(quicSession quicSessionServer) func(ctx context.Context, providerID identity.Identity, config *p2pConnectConfig) (ServiceConn, ServiceConn, error) {
 	return func(ctx context.Context, providerID identity.Identity, config *p2pConnectConfig) (ServiceConn, ServiceConn, error) {
-		conn1, err := quicServer.CommunicationConn(ctx)
-		if err != nil {
-			return nil, nil, fmt.Errorf("could not get QUIC communication connection: %w", err)
-		}
-		conn2, err := quicServer.TransportConn(ctx)
-		if err != nil {
-			return nil, nil, fmt.Errorf("could not get QUIC transport connection: %w", err)
-		}
-
-		return conn1, conn2, nil
+		return quicSession.Conns(ctx)
 	}
 }
 

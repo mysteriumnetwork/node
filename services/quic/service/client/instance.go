@@ -32,8 +32,8 @@ import (
 )
 
 var quicConfig = quic.Config{
-	KeepAlivePeriod:       time.Second * 5,
-	MaxIdleTimeout:        time.Second * 10,
+	KeepAlivePeriod:       qc.KeepAlivePeriod,
+	MaxIdleTimeout:        qc.MaxIdleTimeout,
 	MaxIncomingStreams:    10000,
 	MaxIncomingUniStreams: 10000,
 }
@@ -54,7 +54,7 @@ func NewClient(address string) *client {
 }
 
 func (c *client) DialCommunication(ctx context.Context) (*streams.QuicConnection, error) {
-	protocol := "myst-communication"
+	protocol := qc.ProtocolCommunication
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -65,7 +65,7 @@ func (c *client) DialCommunication(ctx context.Context) (*streams.QuicConnection
 		return nil, fmt.Errorf("initial dial failed: %w", err)
 	}
 
-	if conn.ConnectionState().TLS.NegotiatedProtocol != "myst-communication" {
+	if conn.ConnectionState().TLS.NegotiatedProtocol != qc.ProtocolCommunication {
 		conn.CloseWithError(300, "unexpected protocol")
 		return nil, fmt.Errorf("unexpected protocol: %s", conn.ConnectionState().TLS.NegotiatedProtocol)
 	}
@@ -89,7 +89,7 @@ func (c *client) DialCommunication(ctx context.Context) (*streams.QuicConnection
 						continue
 					}
 				} else {
-					if newConn.ConnectionState().TLS.NegotiatedProtocol != "myst-communication" {
+					if newConn.ConnectionState().TLS.NegotiatedProtocol != qc.ProtocolCommunication {
 						newConn.CloseWithError(300, "unexpected protocol")
 						continue
 					}
@@ -126,7 +126,7 @@ func (c *client) DialCommunication(ctx context.Context) (*streams.QuicConnection
 }
 
 func (c *client) DialTransport(ctx context.Context) (*streams.QuicConnection, error) {
-	protocol := "myst-transport"
+	protocol := qc.ProtocolTransport
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -137,7 +137,7 @@ func (c *client) DialTransport(ctx context.Context) (*streams.QuicConnection, er
 		return nil, fmt.Errorf("initial dial failed: %w", err)
 	}
 
-	if conn.ConnectionState().TLS.NegotiatedProtocol != "myst-transport" {
+	if conn.ConnectionState().TLS.NegotiatedProtocol != qc.ProtocolTransport {
 		conn.CloseWithError(300, "unexpected protocol")
 		return nil, fmt.Errorf("unexpected protocol: %s", conn.ConnectionState().TLS.NegotiatedProtocol)
 	}
@@ -161,7 +161,7 @@ func (c *client) DialTransport(ctx context.Context) (*streams.QuicConnection, er
 						continue
 					}
 				} else {
-					if newConn.ConnectionState().TLS.NegotiatedProtocol != "myst-transport" {
+					if newConn.ConnectionState().TLS.NegotiatedProtocol != qc.ProtocolTransport {
 						newConn.CloseWithError(300, "unexpected protocol")
 						continue
 					}

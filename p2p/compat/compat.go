@@ -18,10 +18,16 @@
 package compat
 
 // Compatibility level of P2P protocol
-const Compatibility = 2
+const Compatibility = 3
 
 // FeaturePBP2P reports whether peer supports new wire format
 // for transportMsg envelopes
 func FeaturePBP2P(peerCompatibility int) bool {
 	return peerCompatibility >= 1
+}
+
+// FeatureQUICSession reports whether peer can join a QUIC session on the consumer's
+// shared port with one connection for both the p2p channel and the service transport.
+func FeatureQUICSession(peerCompatibility int) bool {
+	return peerCompatibility >= 3
 }

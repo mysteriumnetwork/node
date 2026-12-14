@@ -37,7 +37,6 @@ import (
 	"github.com/mysteriumnetwork/node/p2p/compat"
 	"github.com/mysteriumnetwork/node/p2p/nat"
 	"github.com/mysteriumnetwork/node/pb"
-	"github.com/mysteriumnetwork/node/services/quic/service/client"
 	"github.com/mysteriumnetwork/node/trace"
 )
 
@@ -200,20 +199,11 @@ func (m *listener) Listen(providerID identity.Identity, serviceType string, chan
 					return
 				}
 			} else {
-				log.Info().Str("url", config.peerURL).Msg("Consumer provided URL, skipping p2p connection establishment")
+				log.Info().Msg("Consumer provided URL, skipping p2p connection establishment")
 
-				client := client.NewClient(config.peerURL)
-				conn1, err = client.DialCommunication(ctx)
+				conn1, conn2, err = dialQUICConsumer(ctx, config.peerURL)
 				if err != nil {
-					log.Err(err).Msg("Could not dial myst-communication")
-					cancel()
-					return
-				}
-
-				conn2, err = client.DialTransport(ctx)
-				if err != nil {
-					conn1.Close()
-					log.Err(err).Msg("Could not dial myst-transport")
+					log.Err(err).Msg("Could not dial consumer over QUIC")
 					cancel()
 					return
 				}

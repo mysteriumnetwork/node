@@ -58,11 +58,13 @@ func (s *statsTracker) start(sessionSupplier *connectionManager, statsSupplier s
 				continue
 			}
 
-			s.bus.Publish(connectionstate.AppTopicConnectionStatistics, connectionstate.AppEventConnectionStatistics{
+			event := connectionstate.AppEventConnectionStatistics{
 				Stats:       stats,
 				UUID:        sessionSupplier.UUID(),
 				SessionInfo: sessionSupplier.Status(),
-			})
+			}
+			s.bus.Publish(connectionstate.AppTopicConnectionStatistics, event)
+			s.bus.Publish(connectionstate.AppTopicConnectionStatisticsOf(event.UUID), event)
 
 			s.mu.Lock()
 			s.lastStats = stats

@@ -142,7 +142,8 @@ func (ip *InvoicePayer) Start() error {
 		return err
 	}
 
-	err = ip.deps.EventBus.SubscribeWithUID(connectionstate.AppTopicConnectionStatistics, uid.String(), ip.consumeDataTransferredEvent)
+	statsTopic := ip.statisticsTopic()
+	err = ip.deps.EventBus.SubscribeWithUID(statsTopic, uid.String(), ip.consumeDataTransferredEvent)
 	if err != nil {
 		return errors.Wrap(err, "could not subscribe to data transfer events")
 	}
@@ -150,7 +151,7 @@ func (ip *InvoicePayer) Start() error {
 	for {
 		select {
 		case <-ip.stop:
-			_ = ip.deps.EventBus.UnsubscribeWithUID(connectionstate.AppTopicConnectionStatistics, uid.String(), ip.consumeDataTransferredEvent)
+			_ = ip.deps.EventBus.UnsubscribeWithUID(statsTopic, uid.String(), ip.consumeDataTransferredEvent)
 
 			return nil
 		case invoice := <-ip.deps.InvoiceChan:
@@ -301,7 +302,22 @@ func (ip *InvoicePayer) Stop() {
 	})
 }
 
+// statisticsTopic is the statistics topic of this payer's connection. Without a sender
+// UUID it falls back to the topic of all connections, as before connections had topics.
+func (ip *InvoicePayer) statisticsTopic() string {
+	if ip.deps.SenderUUID == "" {
+		return connectionstate.AppTopicConnectionStatistics
+	}
+
+	return connectionstate.AppTopicConnectionStatisticsOf(ip.deps.SenderUUID)
+}
+
 func (ip *InvoicePayer) consumeDataTransferredEvent(e connectionstate.AppEventConnectionStatistics) {
+	// Another connection's traffic must not raise the amount this provider may charge.
+	if ip.deps.SenderUUID != "" && e.UUID != ip.deps.SenderUUID {
+		return
+	}
+
 	// From a server perspective, bytes up are the actual bytes the client downloaded(aka the bytes we pushed to the consumer)
 	// To lessen the confusion, I suggest having the bytes reversed on the session instance.
 	// This way, the session will show that it downloaded the bytes in a manner that is easier to comprehend.

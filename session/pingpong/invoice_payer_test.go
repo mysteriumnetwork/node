@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/mysteriumnetwork/node/core/connection/connectionstate"
 	"github.com/mysteriumnetwork/node/core/storage/boltdb"
 	"github.com/mysteriumnetwork/node/eventbus"
 	"github.com/mysteriumnetwork/node/identity"
@@ -83,6 +84,71 @@ func Test_InvoicePayer_Start_Stop(t *testing.T) {
 
 	err = InvoicePayer.Start()
 	assert.Nil(t, err)
+}
+
+func Test_InvoicePayer_CountsOnlyItsOwnConnectionTraffic(t *testing.T) {
+	ks := identity.NewMockKeystore()
+	acc, err := ks.NewAccount("")
+	assert.Nil(t, err)
+
+	bus := eventbus.New()
+	tracker := session.NewTracker(mbtime.Now)
+	payer := NewInvoicePayer(InvoicePayerDeps{
+		InvoiceChan:               make(chan crypto.Invoice),
+		PeerExchangeMessageSender: &MockPeerExchangeMessageSender{},
+		ConsumerTotalsStorage:     NewConsumerTotalsStorage(eventbus.New()),
+		TimeTracker:               &tracker,
+		Ks:                        ks,
+		AddressProvider:           &mockAddressProvider{},
+		Identity:                  identity.FromAddress(acc.Address.Hex()),
+		Peer:                      identity.FromAddress("0x441Da57A51e42DAB7Daf55909Af93A9b00eEF23C"),
+		EventBus:                  bus,
+		AgreedPrice:               *market.NewPrice(600, 0),
+		SenderUUID:                "own-connection",
+	})
+
+	done := make(chan error)
+	go func() { done <- payer.Start() }()
+	defer func() {
+		payer.Stop()
+		assert.Nil(t, <-done)
+	}()
+
+	publish := func(topic, connectionUUID string, bytes uint64) {
+		bus.Publish(topic, connectionstate.AppEventConnectionStatistics{
+			UUID:  connectionUUID,
+			Stats: connectionstate.Statistics{BytesSent: bytes, BytesReceived: bytes},
+		})
+	}
+
+	// Start subscribes in the background, so publish until the payer counts its traffic.
+	assert.Eventually(t, func() bool {
+		publish(connectionstate.AppTopicConnectionStatisticsOf("own-connection"), "own-connection", 10)
+		return payer.getDataTransferred() == DataTransferred{Up: 10, Down: 10}
+	}, 2*time.Second, 10*time.Millisecond)
+
+	publish(connectionstate.AppTopicConnectionStatistics, "other-connection", 1<<30)
+	publish(connectionstate.AppTopicConnectionStatisticsOf("other-connection"), "other-connection", 1<<30)
+
+	assert.Equal(t, DataTransferred{Up: 10, Down: 10}, payer.getDataTransferred())
+}
+
+func Test_InvoicePayer_IgnoresOtherConnectionsWithoutOwnTopic(t *testing.T) {
+	payer := NewInvoicePayer(InvoicePayerDeps{SenderUUID: "own-connection"})
+
+	payer.consumeDataTransferredEvent(connectionstate.AppEventConnectionStatistics{
+		UUID:  "other-connection",
+		Stats: connectionstate.Statistics{BytesSent: 1 << 30, BytesReceived: 1 << 30},
+	})
+	assert.Equal(t, DataTransferred{}, payer.getDataTransferred())
+
+	legacy := NewInvoicePayer(InvoicePayerDeps{})
+	assert.Equal(t, connectionstate.AppTopicConnectionStatistics, legacy.statisticsTopic())
+	legacy.consumeDataTransferredEvent(connectionstate.AppEventConnectionStatistics{
+		UUID:  "any-connection",
+		Stats: connectionstate.Statistics{BytesSent: 5, BytesReceived: 7},
+	})
+	assert.Equal(t, DataTransferred{Up: 5, Down: 7}, legacy.getDataTransferred())
 }
 
 func Test_InvoicePayer_SendsMessage(t *testing.T) {
