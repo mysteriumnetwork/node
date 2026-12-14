@@ -292,6 +292,12 @@ var (
 		Value:  time.Millisecond * 1500,
 		Hidden: true,
 	}
+	// FlagSessionHistoryRetention sets how long ended sessions are kept in the local session history.
+	FlagSessionHistoryRetention = cli.DurationFlag{
+		Name:  "session-history.retention",
+		Usage: "How long to keep ended sessions in the local session history; older ones are deleted every hour. 0 keeps them forever",
+		Value: 90 * 24 * time.Hour,
+	}
 
 	// FlagResidentCountry sets the resident country
 	FlagResidentCountry = cli.StringFlag{
@@ -365,6 +371,7 @@ func RegisterFlagsNode(flags *[]cli.Flag) error {
 		&FlagDefaultCurrency,
 		&FlagDocsURL,
 		&FlagDNSResolutionHeadstart,
+		&FlagSessionHistoryRetention,
 		&FlagResidentCountry,
 		&FlagWireguardMTU,
 	)
@@ -429,6 +436,7 @@ func ParseFlagsNode(ctx *cli.Context) {
 	Current.ParseStringFlag(ctx, FlagDefaultCurrency)
 	Current.ParseStringFlag(ctx, FlagDocsURL)
 	Current.ParseDurationFlag(ctx, FlagDNSResolutionHeadstart)
+	Current.ParseDurationFlag(ctx, FlagSessionHistoryRetention)
 	Current.ParseIntFlag(ctx, FlagWireguardMTU)
 
 	ValidateAddressFlags(FlagTequilapiAddress, FlagProxyBindAddress)

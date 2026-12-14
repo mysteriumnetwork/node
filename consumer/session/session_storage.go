@@ -81,6 +81,145 @@ func (repo *Storage) Close() {
 	close(repo.stopQueue)
 }
 
+// Pruning limits: how many sessions one write transaction deletes, how long to
+// pause between batches so other writers get the storage lock, and how long to
+// wait after start before the first run.
+var (
+	pruneBatchSize      = 500
+	pruneBatchPause     = 100 * time.Millisecond
+	retentionStartDelay = time.Minute
+)
+
+// StartRetention deletes ended sessions older than retention shortly after
+// start and then every interval, until Close. Without it the history grows
+// forever, and a large history slows down every write to the node database.
+// A zero or negative retention keeps the history forever.
+func (repo *Storage) StartRetention(retention, interval time.Duration) {
+	if retention <= 0 || interval <= 0 {
+		return
+	}
+
+	go func() {
+		timer := time.NewTimer(retentionStartDelay)
+		defer timer.Stop()
+		for {
+			select {
+			case <-repo.stopQueue:
+				return
+			case <-timer.C:
+			}
+
+			deleted, err := repo.Prune(retention)
+			if err != nil {
+				log.Error().Err(err).Msg("Failed to prune session history")
+			} else if deleted > 0 {
+				log.Info().Msgf("Pruned %d sessions older than %s from session history", deleted, retention)
+			}
+			timer.Reset(interval)
+		}
+	}()
+}
+
+// Prune deletes sessions whose last activity is older than retention, except
+// sessions that are still active. It returns how many sessions it deleted.
+func (repo *Storage) Prune(retention time.Duration) (int, error) {
+	cutoff := repo.timeGetter().UTC().Add(-retention)
+	total := 0
+	for {
+		deleted, err := repo.pruneBatch(cutoff)
+		total += deleted
+		if err != nil || deleted < pruneBatchSize {
+			return total, err
+		}
+
+		select {
+		case <-repo.stopQueue:
+			return total, nil
+		case <-time.After(pruneBatchPause):
+		}
+	}
+}
+
+func (repo *Storage) pruneBatch(cutoff time.Time) (int, error) {
+	matcher := &expiredSession{cutoff: cutoff, active: repo.activeSessionIDs()}
+
+	// Find runs in a bolt read transaction, which does not block writers, so it
+	// does not take the storage lock: scanning a large history must not stall
+	// session writes.
+	var expired []History
+	err := repo.storage.DB().
+		From(sessionStorageBucketName).
+		Select(matcher).
+		Limit(pruneBatchSize).
+		Find(&expired)
+	if errors.Is(err, storm.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+
+	repo.storage.Lock()
+	defer repo.storage.Unlock()
+
+	tx, err := repo.storage.DB().From(sessionStorageBucketName).Begin(true)
+	if err != nil {
+		return 0, err
+	}
+	for i := range expired {
+		if err := tx.DeleteStruct(&expired[i]); err != nil && !errors.Is(err, storm.ErrNotFound) {
+			_ = tx.Rollback()
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(expired), nil
+}
+
+func (repo *Storage) activeSessionIDs() map[session_node.ID]struct{} {
+	repo.mu.RLock()
+	defer repo.mu.RUnlock()
+
+	ids := make(map[session_node.ID]struct{}, len(repo.sessionsActive))
+	for id := range repo.sessionsActive {
+		ids[id] = struct{}{}
+	}
+	return ids
+}
+
+// expiredSession matches stored sessions that are not active and whose last
+// activity is before cutoff.
+type expiredSession struct {
+	cutoff time.Time
+	active map[session_node.ID]struct{}
+}
+
+func (m *expiredSession) Match(i interface{}) (bool, error) {
+	var session History
+	switch v := i.(type) {
+	case *History:
+		session = *v
+	case History:
+		session = v
+	default:
+		return false, nil
+	}
+
+	if _, ok := m.active[session.SessionID]; ok {
+		return false, nil
+	}
+	return lastActivity(session).Before(m.cutoff), nil
+}
+
+func lastActivity(session History) time.Time {
+	if session.Updated.After(session.Started) {
+		return session.Updated
+	}
+	return session.Started
+}
+
 // waitForQueue blocks until all queued writes have been processed.
 func (repo *Storage) waitForQueue() {
 	done := make(chan struct{})
