@@ -42,7 +42,7 @@ require (
 	github.com/mysteriumnetwork/go-rest v0.3.1
 	github.com/mysteriumnetwork/go-wondershaper v1.0.1
 	github.com/mysteriumnetwork/gowinlog v0.0.0-20220318151501-96eedb692646
-	github.com/mysteriumnetwork/metrics v0.0.20-0.20261215071045-bbe3e1283367
+	github.com/mysteriumnetwork/metrics v0.0.20
 	github.com/mysteriumnetwork/payments v1.0.1-0.20231124140312-2092954a0c54
 	github.com/mysteriumnetwork/terms v0.0.53
 	github.com/nats-io/nats.go v1.31.0
