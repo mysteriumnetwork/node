@@ -29,6 +29,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/mysteriumnetwork/node/config"
+	"github.com/mysteriumnetwork/node/core/beneficiary"
 	"github.com/mysteriumnetwork/node/core/connection/connectionstate"
 	"github.com/mysteriumnetwork/node/core/discovery"
 	"github.com/mysteriumnetwork/node/eventbus"
@@ -60,6 +61,7 @@ const (
 	stunDetectionEvent       = "stun_detection_event"
 	natTypeDetectionEvent    = "nat_type_detection_event"
 	natTraversalMethod       = "nat_traversal_method"
+	beneficiaryChangedName   = "beneficiary_changed"
 )
 
 // Transport allows sending events
@@ -195,6 +197,7 @@ func (s *Sender) Subscribe(bus eventbus.Subscriber) error {
 		p2p.AppTopicSTUN:                             s.sendSTUNDetectionStatus,
 		behavior.AppTopicNATTypeDetected:             s.sendNATType,
 		p2pnat.AppTopicNATTraversalMethod:            s.sendNATtraversalMethod,
+		beneficiary.AppTopicBeneficiaryChanged:       s.sendBeneficiaryChanged,
 	}
 
 	for topic, fn := range subscription {
@@ -212,6 +215,10 @@ func (s *Sender) sendNATtraversalMethod(method p2pnat.NATTraversalMethod) {
 		NATMethod: method.Method,
 		Success:   method.Success,
 	})
+}
+
+func (s *Sender) sendBeneficiaryChanged(e beneficiary.AppEventBeneficiaryChanged) {
+	s.sendEvent(beneficiaryChangedName, e)
 }
 
 func (s *Sender) sendNATType(natType nat.NATType) {

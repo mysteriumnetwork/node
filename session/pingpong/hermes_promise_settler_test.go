@@ -27,8 +27,10 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/mysteriumnetwork/node/core/beneficiary"
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/identity/registry"
+	"github.com/mysteriumnetwork/node/mocks"
 	"github.com/mysteriumnetwork/node/session/pingpong/event"
 	"github.com/mysteriumnetwork/payments/bindings"
 	"github.com/mysteriumnetwork/payments/client"
@@ -777,6 +779,48 @@ func (mrsp *mockRegistrationStatusProvider) GetRegistrationStatus(chainID int64,
 
 var errMock = errors.New("explosions everywhere")
 var mockID = identity.FromAddress("0x0000000000000000000000000000000000000001")
+
+func TestPromiseSettler_settleWithNewBeneficiaryReportsChangeOnce(t *testing.T) {
+	bus := mocks.NewEventBus()
+	tm := &mockTransactor{idToReturn: "123", settleError: errors.New("rejected")}
+	settler := &hermesPromiseSettler{transactor: tm, publisher: bus}
+
+	previous := common.HexToAddress("0xAAA3333333333333333333333333333333333333")
+	newBeneficiary := common.HexToAddress("0x6666666666666666666666666666666666666666")
+	otherHermesID := common.HexToAddress("0x00000000000000000000000000000000000000003")
+
+	// when the transactor rejects the settlement, nothing is reported
+	_, err := settler.settleWithNewBeneficiary(mockID, hermesID, previous, newBeneficiary, crypto.Promise{})
+	assert.Error(t, err)
+	assert.Empty(t, bus.GetEventHistory())
+
+	// when the transactor accepts it, the change is reported
+	tm.settleError = nil
+	id, err := settler.settleWithNewBeneficiary(mockID, hermesID, previous, newBeneficiary, crypto.Promise{})
+	assert.NoError(t, err)
+	assert.Equal(t, "123", id)
+	assert.Equal(t, []mocks.EventBusEntry{{
+		Topic: beneficiary.AppTopicBeneficiaryChanged,
+		Event: beneficiary.AppEventBeneficiaryChanged{
+			Identity:    mockID.Address,
+			Stage:       beneficiary.ChangeStageSubmitted,
+			Previous:    "0xaaa3333333333333333333333333333333333333",
+			Beneficiary: "0x6666666666666666666666666666666666666666",
+		},
+	}}, bus.GetEventHistory())
+
+	// when the same change is submitted again with another hermes, it is not reported again
+	bus.Clear()
+	_, err = settler.settleWithNewBeneficiary(mockID, otherHermesID, previous, newBeneficiary, crypto.Promise{})
+	assert.NoError(t, err)
+	assert.Empty(t, bus.GetEventHistory())
+
+	// when the beneficiary changes once more, it is reported
+	_, err = settler.settleWithNewBeneficiary(mockID, hermesID, newBeneficiary, previous, crypto.Promise{})
+	assert.NoError(t, err)
+	assert.Len(t, bus.GetEventHistory(), 1)
+}
+
 var hermesID = common.HexToAddress("0x00000000000000000000000000000000000000002")
 var beneficiaryID = common.HexToAddress("0x00000000000000000000000000000000000000132")
 var mockChainIdentity = "0" + mockID.Address

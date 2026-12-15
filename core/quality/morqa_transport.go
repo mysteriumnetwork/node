@@ -24,6 +24,7 @@ import (
 
 	"github.com/mysteriumnetwork/metrics"
 	"github.com/mysteriumnetwork/node/config"
+	"github.com/mysteriumnetwork/node/core/beneficiary"
 	"github.com/mysteriumnetwork/node/core/location/locationstate"
 	"github.com/mysteriumnetwork/node/market"
 )
@@ -93,6 +94,8 @@ func mapEventToMetric(event Event) (string, *metrics.Event) {
 		return natTypeToMetricsEvent(event.Context.(natTypeEvent))
 	case natTraversalMethod:
 		return natTraversalMethodToMetricsEvent(event.Context.(natMethodEvent))
+	case beneficiaryChangedName:
+		return beneficiaryChangedToMetricsEvent(event.Context.(beneficiary.AppEventBeneficiaryChanged))
 	}
 
 	return "", nil
@@ -105,6 +108,19 @@ func natTraversalMethodToMetricsEvent(event natMethodEvent) (string, *metrics.Ev
 			NatMethod: &metrics.NatMethodResult{
 				Method:  event.NATMethod,
 				Success: event.Success,
+			},
+		},
+	}
+}
+
+func beneficiaryChangedToMetricsEvent(event beneficiary.AppEventBeneficiaryChanged) (string, *metrics.Event) {
+	return event.Identity, &metrics.Event{
+		IsProvider: true,
+		Metric: &metrics.Event_BeneficiaryChange{
+			BeneficiaryChange: &metrics.BeneficiaryChangePayload{
+				PreviousBeneficiary: event.Previous,
+				Beneficiary:         event.Beneficiary,
+				Stage:               string(event.Stage),
 			},
 		},
 	}
