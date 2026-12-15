@@ -24,6 +24,9 @@ import (
 	"github.com/asdine/storm/v3"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/pkg/errors"
+	"github.com/rs/zerolog/log"
+
+	"github.com/mysteriumnetwork/node/eventbus"
 )
 
 const (
@@ -47,30 +50,84 @@ type BeneficiaryStorage interface {
 	Save(identity, address string) error
 }
 
+type chainBeneficiaryProvider interface {
+	GetBeneficiary(identity common.Address) (common.Address, error)
+}
+
 // AddressStorage handles storing of beneficiary address
 type AddressStorage struct {
-	storage localStorage
+	storage   localStorage
+	chain     chainBeneficiaryProvider
+	publisher eventbus.Publisher
 }
 
 // NewAddressStorage constructor
-func NewAddressStorage(storage localStorage) *AddressStorage {
+func NewAddressStorage(storage localStorage, chain chainBeneficiaryProvider, publisher eventbus.Publisher) *AddressStorage {
 	return &AddressStorage{
-		storage: storage,
+		storage:   storage,
+		chain:     chain,
+		publisher: publisher,
 	}
 }
 
-// Save beneficiary address for identity
+// Save beneficiary address for identity. If it differs from the beneficiary
+// earnings were settled to so far, AppTopicBeneficiaryChanged is published.
 func (as *AddressStorage) Save(identity, address string) error {
 	if !common.IsHexAddress(address) {
 		return ErrInvalidAddress
 	}
+
+	previous := as.currentBeneficiary(identity)
 
 	store := &storedBeneficiary{
 		ID:          strings.ToLower(identity),
 		Beneficiary: address,
 		LastUpdated: time.Now().UTC(),
 	}
-	return as.storage.Store(bucket, store)
+	if err := as.storage.Store(bucket, store); err != nil {
+		return err
+	}
+
+	previous, address = normalizeAddress(previous), normalizeAddress(address)
+	if previous != address {
+		as.publisher.Publish(AppTopicBeneficiaryChanged, AppEventBeneficiaryChanged{
+			Identity:    strings.ToLower(identity),
+			Stage:       ChangeStageSaved,
+			Previous:    previous,
+			Beneficiary: address,
+		})
+	}
+
+	return nil
+}
+
+// currentBeneficiary returns the beneficiary earnings are settled to: the one stored
+// on the node if there is one, else the one on-chain. Empty if it can't be determined.
+func (as *AddressStorage) currentBeneficiary(identity string) string {
+	stored, err := as.Address(identity)
+	if err == nil {
+		return stored
+	}
+	if !errors.Is(err, ErrNotFound) {
+		log.Warn().Err(err).Str("identity", identity).Msg("Failed to read stored beneficiary, reporting the change without it")
+		return ""
+	}
+
+	onChain, err := as.chain.GetBeneficiary(common.HexToAddress(identity))
+	if err != nil {
+		log.Warn().Err(err).Str("identity", identity).Msg("Failed to get beneficiary on-chain, reporting the change without it")
+		return ""
+	}
+	return onChain.Hex()
+}
+
+// normalizeAddress returns the address as 0x-prefixed lowercase hex, so the
+// same address compares and reports equally whatever its case or prefix.
+func normalizeAddress(address string) string {
+	if !common.IsHexAddress(address) {
+		return strings.ToLower(address)
+	}
+	return strings.ToLower(common.HexToAddress(address).Hex())
 }
 
 // Address retrieve beneficiary address for identity

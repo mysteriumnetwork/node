@@ -141,6 +141,8 @@ type hermesPromiseSettler struct {
 	hf                         hermesFees
 	observerApi                observerApi
 	beneficiaryLocalStorage    beneficiary.BeneficiaryStorage
+	reportedBeneficiaries      map[string]common.Address
+	reportedBeneficiariesLock  sync.Mutex
 	currentState               map[identity.Identity]settlementState
 	settleQueue                chan receivedPromise
 	stop                       chan struct{}
@@ -418,8 +420,9 @@ func (aps *hermesPromiseSettler) listenForSettlementRequests() {
 				return aps.transactor.SettleAndRebalance(p.hermesID.Hex(), p.provider.Address, promise)
 			}
 			if changed {
+				previous := p.beneficiary
 				settleFunc = func(promise crypto.Promise) (string, error) {
-					return aps.transactor.SettleWithBeneficiary(p.provider.Address, channel.Beneficiary.Hex(), p.hermesID.Hex(), promise)
+					return aps.settleWithNewBeneficiary(p.provider, p.hermesID, previous, beneficiary, promise)
 				}
 			}
 			channel.Beneficiary = beneficiary
@@ -508,8 +511,9 @@ func (aps *hermesPromiseSettler) forceSettle(async bool, chainID int64, provider
 			return aps.transactor.SettleAndRebalance(hermesID.Hex(), providerID.Address, promise)
 		}
 		if changed {
+			previous := channel.Beneficiary
 			settleFunc = func(promise crypto.Promise) (string, error) {
-				return aps.transactor.SettleWithBeneficiary(providerID.Address, channel.Beneficiary.Hex(), hermesID.Hex(), promise)
+				return aps.settleWithNewBeneficiary(providerID, hermesID, previous, beneficiary, promise)
 			}
 			channel.Beneficiary = beneficiary
 		}
@@ -1570,6 +1574,40 @@ func formTXUrl(txHash string, chainID int64) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported chainID(%v) for tx url", chainID)
 	}
+}
+
+// settleWithNewBeneficiary settles the promise through the transactor endpoint that also changes
+// the provider's beneficiary on-chain, and reports the change once the transactor accepts it.
+func (aps *hermesPromiseSettler) settleWithNewBeneficiary(provider identity.Identity, hermesID, previous, newBeneficiary common.Address, promise crypto.Promise) (string, error) {
+	id, err := aps.transactor.SettleWithBeneficiary(provider.Address, newBeneficiary.Hex(), hermesID.Hex(), promise)
+	if err != nil {
+		return id, err
+	}
+
+	aps.reportBeneficiaryChange(provider, previous, newBeneficiary)
+	return id, nil
+}
+
+// reportBeneficiaryChange publishes a submitted beneficiary change, once per change: settling
+// with other hermeses or retrying a failed settlement submits the same change again.
+func (aps *hermesPromiseSettler) reportBeneficiaryChange(provider identity.Identity, previous, newBeneficiary common.Address) {
+	aps.reportedBeneficiariesLock.Lock()
+	defer aps.reportedBeneficiariesLock.Unlock()
+
+	if aps.reportedBeneficiaries == nil {
+		aps.reportedBeneficiaries = make(map[string]common.Address)
+	}
+	if reported, ok := aps.reportedBeneficiaries[provider.Address]; ok && reported == newBeneficiary {
+		return
+	}
+	aps.reportedBeneficiaries[provider.Address] = newBeneficiary
+
+	aps.publisher.Publish(beneficiary.AppTopicBeneficiaryChanged, beneficiary.AppEventBeneficiaryChanged{
+		Identity:    provider.Address,
+		Stage:       beneficiary.ChangeStageSubmitted,
+		Previous:    strings.ToLower(previous.Hex()),
+		Beneficiary: strings.ToLower(newBeneficiary.Hex()),
+	})
 }
 
 func (aps *hermesPromiseSettler) validateBeneficiary(chainID int64, identity, currentBeneficiary common.Address) (common.Address, bool, error) {
