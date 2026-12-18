@@ -21,9 +21,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -129,6 +131,11 @@ func (tc *testContext) SetupTest() {
 		KeepAlive: KeepAliveConfig{
 			SendInterval:    100 * time.Millisecond,
 			MaxSendErrCount: 5,
+		},
+		PriceDrop: PriceDropConfig{
+			Enabled:       true,
+			Percent:       10,
+			CheckInterval: 5 * time.Minute,
 		},
 	}
 	tc.fakeIPResolver = ip.NewResolverMock("ip")
@@ -402,34 +409,149 @@ func (tc *testContext) TestConnectMethodReturnsErrorIfConnectionExitsDuringConne
 	assert.Equal(tc.T(), ErrConnectionFailed, err)
 }
 
-func (tc *testContext) TestDisconnectDueToPriceDrop() {
-	tc.fakeConnectionFactory.mockConnection.onStartReportStates = []fakeState{
-		connectedState,
-	}
-	tc.connManager.priceCheckInterval = time.Millisecond
+func testPrice(perGiB, perHour int64) market.Price {
+	return market.Price{PricePerGiB: big.NewInt(perGiB), PricePerHour: big.NewInt(perHour)}
+}
 
-	mux := sync.RWMutex{}
-	proposalLookup := func() (proposal *proposal.PricedServiceProposal, err error) {
-		mux.RLock()
-		defer mux.RUnlock()
-		return &activeProposal, nil
-	}
-
-	err := tc.connManager.Connect(consumerID, hermesID, proposalLookup, ConnectParams{})
+func (tc *testContext) connectAtPrice(price market.Price) {
+	sessionProposal := activeProposal
+	sessionProposal.Price = price
+	err := tc.connManager.Connect(consumerID, hermesID, func() (*proposal.PricedServiceProposal, error) {
+		return &sessionProposal, nil
+	}, ConnectParams{})
 	assert.NoError(tc.T(), err)
-	assert.Equal(tc.T(), connectionstate.Connected, tc.connManager.Status().State)
+}
 
-	newPrice := market.Price{
-		PricePerHour: big.NewInt(1),
-		PricePerGiB:  big.NewInt(1),
+func (tc *testContext) waitForState(state connectionstate.State) {
+	assert.Eventually(tc.T(), func() bool {
+		return tc.connManager.Status().State == state
+	}, 5*time.Second, time.Millisecond, "waiting for state %s", state)
+}
+
+func (tc *testContext) TestPriceDropDisconnect() {
+	prices := testPrice
+	enabled := PriceDropConfig{Enabled: true, Percent: 10, CheckInterval: time.Millisecond}
+	disabled := PriceDropConfig{Enabled: false, Percent: 10, CheckInterval: time.Millisecond}
+
+	for name, test := range map[string]struct {
+		priceDrop        PriceDropConfig
+		sessionPrice     market.Price
+		currentPrice     market.Price
+		wantDisconnected bool
+	}{
+		"per-GiB price fell by the percent":        {enabled, prices(100, 100), prices(90, 100), true},
+		"per-hour price fell by the percent":       {enabled, prices(100, 100), prices(100, 90), true},
+		"price fell by less than the percent":      {enabled, prices(100, 100), prices(91, 91), false},
+		"price went up":                            {enabled, prices(100, 100), prices(150, 150), false},
+		"price fell but the check is disabled":     {disabled, prices(100, 100), prices(1, 1), false},
+		"price fell by more than a lower percent":  {PriceDropConfig{Enabled: true, Percent: 5, CheckInterval: time.Millisecond}, prices(100, 100), prices(94, 100), true},
+		"price fell by less than a higher percent": {PriceDropConfig{Enabled: true, Percent: 50, CheckInterval: time.Millisecond}, prices(100, 100), prices(60, 60), false},
+	} {
+		tc.Run(name, func() {
+			tc.SetupTest()
+			tc.fakeConnectionFactory.mockConnection.onStartReportStates = []fakeState{connectedState}
+			tc.connManager.config.PriceDrop = test.priceDrop
+			pricer := &stubPricer{price: test.currentPrice}
+			tc.connManager.pricer = pricer
+
+			tc.connectAtPrice(test.sessionPrice)
+
+			if test.wantDisconnected {
+				tc.waitForState(connectionstate.NotConnected)
+				return
+			}
+			if test.priceDrop.Enabled {
+				// Let the check compare the prices a few times before asserting that it kept the session.
+				assert.Eventually(tc.T(), func() bool { return pricer.calls.Load() >= 3 }, 5*time.Second, time.Millisecond)
+			} else {
+				waitABit()
+				assert.Zero(tc.T(), pricer.calls.Load(), "the disabled check must not look up the price")
+			}
+			assert.Equal(tc.T(), connectionstate.Connected, tc.connManager.Status().State)
+			assert.NoError(tc.T(), tc.connManager.Disconnect())
+		})
 	}
-	mux.Lock()
-	activeProposal.Price = newPrice
-	mux.Unlock()
+}
 
-	waitABit()
+func (tc *testContext) TestPriceDropCheckOfEndedSessionKeepsNextSession() {
+	tc.fakeConnectionFactory.mockConnection.onStartReportStates = []fakeState{connectedState}
+	tc.connManager.config.PriceDrop = PriceDropConfig{Enabled: true, Percent: 10, CheckInterval: time.Millisecond}
+	pricer := &stubPricer{price: testPrice(50, 50), release: make(chan struct{})}
+	tc.connManager.pricer = pricer
 
-	assert.Equal(tc.T(), connectionstate.NotConnected, tc.connManager.Status().State)
+	// The first session starts at 100, and its first price lookup hangs.
+	tc.connectAtPrice(testPrice(100, 100))
+	assert.Eventually(tc.T(), func() bool { return pricer.calls.Load() == 1 }, 5*time.Second, time.Millisecond)
+	assert.NoError(tc.T(), tc.connManager.Disconnect())
+	tc.waitForState(connectionstate.NotConnected)
+
+	// The next session starts at the current price of 50 and checks it a few times.
+	tc.connectAtPrice(testPrice(50, 50))
+	tc.waitForState(connectionstate.Connected)
+	assert.Eventually(tc.T(), func() bool { return pricer.calls.Load() >= 3 }, 5*time.Second, time.Millisecond)
+
+	// The first session's lookup returns 50, a 50% drop from its own start price.
+	// It must not disconnect the next session.
+	close(pricer.release)
+	assert.Never(tc.T(), func() bool {
+		return tc.connManager.Status().State != connectionstate.Connected
+	}, 100*time.Millisecond, time.Millisecond)
+	assert.NoError(tc.T(), tc.connManager.Disconnect())
+}
+
+func Test_priceDropPercent(t *testing.T) {
+	wei := func(s string) *big.Int {
+		v, ok := new(big.Int).SetString(s, 10)
+		if !ok {
+			t.Fatalf("bad number %q", s)
+		}
+		return v
+	}
+
+	for name, test := range map[string]struct {
+		from, to *big.Int
+		want     float64
+	}{
+		"fell by 10%":                  {big.NewInt(100), big.NewInt(90), 10},
+		"fell by 9%":                   {big.NewInt(100), big.NewInt(91), 9},
+		"went up":                      {big.NewInt(100), big.NewInt(110), -10},
+		"unchanged":                    {big.NewInt(100), big.NewInt(100), 0},
+		"fell to zero":                 {big.NewInt(100), big.NewInt(0), 100},
+		"free price":                   {big.NewInt(0), big.NewInt(0), 0},
+		"missing price":                {nil, big.NewInt(1), 0},
+		"prices above the int64 range": {wei("20000000000000000000"), wei("18000000000000000000"), 10},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.InDelta(t, test.want, priceDropPercent(test.from, test.to), 1e-9)
+		})
+	}
+}
+
+func TestPriceDropConfig_Validate(t *testing.T) {
+	for name, test := range map[string]struct {
+		config  PriceDropConfig
+		wantErr bool
+	}{
+		"default":                     {DefaultConfig().PriceDrop, false},
+		"disabled with empty values":  {PriceDropConfig{}, false},
+		"zero percent":                {PriceDropConfig{Enabled: true, Percent: 0, CheckInterval: time.Minute}, true},
+		"negative percent":            {PriceDropConfig{Enabled: true, Percent: -5, CheckInterval: time.Minute}, true},
+		"percent above 100":           {PriceDropConfig{Enabled: true, Percent: 101, CheckInterval: time.Minute}, true},
+		"percent is not a number":     {PriceDropConfig{Enabled: true, Percent: math.NaN(), CheckInterval: time.Minute}, true},
+		"zero interval":               {PriceDropConfig{Enabled: true, Percent: 10}, true},
+		"interval without a unit":     {PriceDropConfig{Enabled: true, Percent: 10, CheckInterval: 300}, true},
+		"interval below one second":   {PriceDropConfig{Enabled: true, Percent: 10, CheckInterval: 999 * time.Millisecond}, true},
+		"100 percent and an interval": {PriceDropConfig{Enabled: true, Percent: 100, CheckInterval: time.Second}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := test.config.Validate()
+			if test.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
 }
 
 func (tc *testContext) Test_PaymentManager_WhenManagerMadeConnectionIsStarted() {
@@ -746,6 +868,21 @@ type mockLocationResolver struct{}
 
 func (mlr *mockLocationResolver) GetOrigin() locationstate.Location {
 	return consumerLocation
+}
+
+// stubPricer returns a fixed price and counts the lookups.
+// If release is set, the first lookup waits until release is closed.
+type stubPricer struct {
+	price   market.Price
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (sp *stubPricer) GetCurrentPrice(nodeType string, country string, serviceType string) (market.Price, error) {
+	if sp.calls.Add(1) == 1 && sp.release != nil {
+		<-sp.release
+	}
+	return sp.price, nil
 }
 
 type mockPricer struct{}

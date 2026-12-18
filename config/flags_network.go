@@ -108,6 +108,24 @@ var (
 		Usage: "Restore connection automatically once it failed",
 		Value: false,
 	}
+	// FlagPriceDropDisconnect disconnects a consumer session once the provider's price falls far enough below the session's starting price.
+	FlagPriceDropDisconnect = cli.BoolFlag{
+		Name:  "price-drop-disconnect.enabled",
+		Usage: "Disconnect a consumer session when the provider's current price falls price-drop-disconnect.percent or more below the price the session started with, so that the next connection pays the lower price",
+		Value: true,
+	}
+	// FlagPriceDropDisconnectPercent sets how far the price has to fall to disconnect a consumer session.
+	FlagPriceDropDisconnectPercent = cli.Float64Flag{
+		Name:  "price-drop-disconnect.percent",
+		Usage: "How far the per-GiB or the per-hour price has to fall, in percent of the session's starting price, to disconnect the session (more than 0, at most 100)",
+		Value: 10,
+	}
+	// FlagPriceDropDisconnectInterval sets how often a consumer session checks the provider's current price.
+	FlagPriceDropDisconnectInterval = cli.DurationFlag{
+		Name:  "price-drop-disconnect.interval",
+		Usage: "How often a consumer session compares the provider's current price with the price it started with, with a unit (for example 30s or 5m), at least 1s",
+		Value: 5 * time.Minute,
+	}
 	// FlagSTUNservers list of STUN server to be used to detect NAT type.
 	FlagSTUNservers = cli.StringSliceFlag{
 		Name:  "stun-servers",
@@ -172,6 +190,9 @@ func RegisterFlagsNetwork(flags *[]cli.Flag) {
 		&FlagChainID,
 		&FlagKeepConnectedOnFail,
 		&FlagAutoReconnect,
+		&FlagPriceDropDisconnect,
+		&FlagPriceDropDisconnectPercent,
+		&FlagPriceDropDisconnectInterval,
 		&FlagSTUNservers,
 		&FlagLocalServiceDiscovery,
 		&FlagUDPListenPorts,
@@ -196,6 +217,9 @@ func ParseFlagsNetwork(ctx *cli.Context) {
 	Current.ParseInt64Flag(ctx, FlagChainID)
 	Current.ParseBoolFlag(ctx, FlagKeepConnectedOnFail)
 	Current.ParseBoolFlag(ctx, FlagAutoReconnect)
+	Current.ParseBoolFlag(ctx, FlagPriceDropDisconnect)
+	Current.ParseFloat64Flag(ctx, FlagPriceDropDisconnectPercent)
+	Current.ParseDurationFlag(ctx, FlagPriceDropDisconnectInterval)
 	Current.ParseStringSliceFlag(ctx, FlagSTUNservers)
 	Current.ParseBoolFlag(ctx, FlagLocalServiceDiscovery)
 	Current.ParseStringFlag(ctx, FlagUDPListenPorts)
