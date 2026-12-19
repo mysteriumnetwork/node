@@ -582,6 +582,16 @@ func (di *Dependencies) bootstrapNodeComponents(nodeOptions node.Options, tequil
 
 	di.bootstrapBeneficiarySaver(nodeOptions)
 
+	connectionConfig := connection.DefaultConfig()
+	connectionConfig.PriceDrop = connection.PriceDropConfig{
+		Enabled:       config.GetBool(config.FlagPriceDropDisconnect),
+		Percent:       config.GetFloat64(config.FlagPriceDropDisconnectPercent),
+		CheckInterval: config.GetDuration(config.FlagPriceDropDisconnectInterval),
+	}
+	if err := connectionConfig.PriceDrop.Validate(); err != nil {
+		return fmt.Errorf("invalid price drop disconnect configuration: %w", err)
+	}
+
 	di.ConnectionRegistry = connection.NewRegistry()
 	di.MultiConnectionManager = connection.NewMultiConnectionManager(func() connection.Manager {
 		return connection.NewManager(
@@ -597,7 +607,7 @@ func (di *Dependencies) bootstrapNodeComponents(nodeOptions node.Options, tequil
 			di.EventBus,
 			di.IPResolver,
 			di.LocationResolver,
-			connection.DefaultConfig(),
+			connectionConfig,
 			config.GetDuration(config.FlagStatsReportInterval),
 			connection.NewValidator(
 				di.ConsumerBalanceTracker,
