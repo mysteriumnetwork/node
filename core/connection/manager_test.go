@@ -35,6 +35,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/mysteriumnetwork/node/communication/nats"
+	"github.com/mysteriumnetwork/node/config"
 	"github.com/mysteriumnetwork/node/core/connection/connectionstate"
 	"github.com/mysteriumnetwork/node/core/discovery/proposal"
 	"github.com/mysteriumnetwork/node/core/ip"
@@ -413,8 +414,21 @@ func testPrice(perGiB, perHour int64) market.Price {
 	return market.Price{PricePerGiB: big.NewInt(perGiB), PricePerHour: big.NewInt(perHour)}
 }
 
+// priceCheckLocation is the location of the sessions in the price-drop tests.
+var priceCheckLocation = market.Location{IPType: "residential", Country: "DE"}
+
+// usePriceDropCheck configures the price check and the pricer for the next sessions.
+// It also stops the keepalive pings: the mock channel fails them, and the failure
+// would disconnect the session on its own, hiding whether the price check did it.
+func (tc *testContext) usePriceDropCheck(priceDrop PriceDropConfig, pricer *stubPricer) {
+	tc.connManager.config.PriceDrop = priceDrop
+	tc.connManager.config.KeepAlive.SendInterval = time.Hour
+	tc.connManager.pricer = pricer
+}
+
 func (tc *testContext) connectAtPrice(price market.Price) {
 	sessionProposal := activeProposal
+	sessionProposal.Location = priceCheckLocation
 	sessionProposal.Price = price
 	err := tc.connManager.Connect(consumerID, hermesID, func() (*proposal.PricedServiceProposal, error) {
 		return &sessionProposal, nil
@@ -450,19 +464,21 @@ func (tc *testContext) TestPriceDropDisconnect() {
 		tc.Run(name, func() {
 			tc.SetupTest()
 			tc.fakeConnectionFactory.mockConnection.onStartReportStates = []fakeState{connectedState}
-			tc.connManager.config.PriceDrop = test.priceDrop
 			pricer := &stubPricer{price: test.currentPrice}
-			tc.connManager.pricer = pricer
+			tc.usePriceDropCheck(test.priceDrop, pricer)
 
 			tc.connectAtPrice(test.sessionPrice)
 
 			if test.wantDisconnected {
 				tc.waitForState(connectionstate.NotConnected)
+				assert.Equal(tc.T(), int32(1), pricer.calls.Load(), "the first price check must disconnect")
+				pricer.assertLookedUp(tc.T(), priceCheckLocation, activeServiceType)
 				return
 			}
 			if test.priceDrop.Enabled {
 				// Let the check compare the prices a few times before asserting that it kept the session.
 				assert.Eventually(tc.T(), func() bool { return pricer.calls.Load() >= 3 }, 5*time.Second, time.Millisecond)
+				pricer.assertLookedUp(tc.T(), priceCheckLocation, activeServiceType)
 			} else {
 				waitABit()
 				assert.Zero(tc.T(), pricer.calls.Load(), "the disabled check must not look up the price")
@@ -475,9 +491,8 @@ func (tc *testContext) TestPriceDropDisconnect() {
 
 func (tc *testContext) TestPriceDropCheckOfEndedSessionKeepsNextSession() {
 	tc.fakeConnectionFactory.mockConnection.onStartReportStates = []fakeState{connectedState}
-	tc.connManager.config.PriceDrop = PriceDropConfig{Enabled: true, Percent: 10, CheckInterval: time.Millisecond}
 	pricer := &stubPricer{price: testPrice(50, 50), release: make(chan struct{})}
-	tc.connManager.pricer = pricer
+	tc.usePriceDropCheck(PriceDropConfig{Enabled: true, Percent: 10, CheckInterval: time.Millisecond}, pricer)
 
 	// The first session starts at 100, and its first price lookup hangs.
 	tc.connectAtPrice(testPrice(100, 100))
@@ -492,11 +507,25 @@ func (tc *testContext) TestPriceDropCheckOfEndedSessionKeepsNextSession() {
 
 	// The first session's lookup returns 50, a 50% drop from its own start price.
 	// It must not disconnect the next session.
+	// Never can return while its last check still runs, so the check must not read
+	// tc.connManager, which the next test replaces.
 	close(pricer.release)
+	manager := tc.connManager
 	assert.Never(tc.T(), func() bool {
-		return tc.connManager.Status().State != connectionstate.Connected
+		return manager.Status().State != connectionstate.Connected
 	}, 100*time.Millisecond, time.Millisecond)
-	assert.NoError(tc.T(), tc.connManager.Disconnect())
+	assert.NoError(tc.T(), manager.Disconnect())
+}
+
+func TestPriceDropDefaults(t *testing.T) {
+	// The defaults keep the behaviour from before the check was configurable.
+	want := PriceDropConfig{Enabled: true, Percent: 10, CheckInterval: 5 * time.Minute}
+	assert.Equal(t, want, DefaultConfig().PriceDrop)
+	assert.Equal(t, want, PriceDropConfig{
+		Enabled:       config.FlagPriceDropDisconnect.Value,
+		Percent:       config.FlagPriceDropDisconnectPercent.Value,
+		CheckInterval: config.FlagPriceDropDisconnectInterval.Value,
+	})
 }
 
 func Test_priceDropPercent(t *testing.T) {
@@ -870,19 +899,36 @@ func (mlr *mockLocationResolver) GetOrigin() locationstate.Location {
 	return consumerLocation
 }
 
-// stubPricer returns a fixed price and counts the lookups.
+// stubPricer returns a fixed price, counts the lookups and records what was looked up.
 // If release is set, the first lookup waits until release is closed.
 type stubPricer struct {
 	price   market.Price
 	release chan struct{}
 	calls   atomic.Int32
+
+	mu      sync.Mutex
+	lookups []string
 }
 
 func (sp *stubPricer) GetCurrentPrice(nodeType string, country string, serviceType string) (market.Price, error) {
+	sp.mu.Lock()
+	sp.lookups = append(sp.lookups, nodeType+"/"+country+"/"+serviceType)
+	sp.mu.Unlock()
+
 	if sp.calls.Add(1) == 1 && sp.release != nil {
 		<-sp.release
 	}
 	return sp.price, nil
+}
+
+// assertLookedUp asserts that every lookup was for the session's location and service type.
+func (sp *stubPricer) assertLookedUp(t *testing.T, location market.Location, serviceType string) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	assert.NotEmpty(t, sp.lookups)
+	for _, lookup := range sp.lookups {
+		assert.Equal(t, location.IPType+"/"+location.Country+"/"+serviceType, lookup)
+	}
 }
 
 type mockPricer struct{}
