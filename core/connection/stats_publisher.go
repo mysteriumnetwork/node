@@ -27,31 +27,73 @@ import (
 	"github.com/mysteriumnetwork/node/eventbus"
 )
 
+// connectionStatsInterval is the longest time between two statistics events on a
+// connection's own topic. The connection's invoice payer checks every invoice
+// against its connection's latest statistics, and providers measure the traffic
+// every second, so these events must stay fresh whatever the report interval is.
+const connectionStatsInterval = time.Second
+
 type statsSupplier interface {
 	Statistics() (connectionstate.Statistics, error)
 }
 
+type sessionSupplier interface {
+	UUID() string
+	Status() connectionstate.Status
+}
+
+// statsTracker reads a connection's statistics and publishes them. Every read goes
+// to the connection's own topic (AppTopicConnectionStatisticsOf), at most
+// connectionStatsInterval apart. The shared AppTopicConnectionStatistics, which the
+// session history, quality reports, node state and the mobile statistics callback
+// use, gets a read once per interval on average, so a node with many connections
+// can report them less often.
 type statsTracker struct {
-	done     chan struct{}
-	bus      eventbus.Publisher
-	interval time.Duration
+	done        chan struct{}
+	bus         eventbus.Publisher
+	interval    time.Duration
+	ownInterval time.Duration
 
 	mu        sync.RWMutex
 	lastStats connectionstate.Statistics
 }
 
 func newStatsTracker(bus eventbus.Publisher, interval time.Duration) statsTracker {
+	ownInterval := connectionStatsInterval
+	if interval > 0 && interval < ownInterval {
+		ownInterval = interval
+	}
+	if interval <= 0 {
+		// Report every read, as an interval of zero did before.
+		interval = ownInterval
+	}
+
 	return statsTracker{
-		done:     make(chan struct{}),
-		bus:      bus,
-		interval: interval,
+		done:        make(chan struct{}),
+		bus:         bus,
+		interval:    interval,
+		ownInterval: ownInterval,
 	}
 }
 
-func (s *statsTracker) start(sessionSupplier *connectionManager, statsSupplier statsSupplier) {
+func (s *statsTracker) start(session sessionSupplier, statsSupplier statsSupplier) {
+	startedAt := time.Now()
+	ticker := time.NewTicker(s.ownInterval)
+	defer ticker.Stop()
+
+	s.run(ticker.C, startedAt, session, statsSupplier)
+}
+
+func (s *statsTracker) run(ticks <-chan time.Time, startedAt time.Time, session sessionSupplier, statsSupplier statsSupplier) {
+	// Shared reports follow the schedule startedAt + n*interval. A tick counts for a
+	// report due up to half a tick later, so a tick that comes a few microseconds
+	// early does not skip a report. After a late tick, reports that were missed are
+	// dropped instead of sent together.
+	nextReport := startedAt.Add(s.interval)
+	slack := s.ownInterval / 2
 	for {
 		select {
-		case <-time.After(s.interval):
+		case tick := <-ticks:
 			stats, err := statsSupplier.Statistics()
 			if err != nil {
 				log.Warn().Err(err).Msg("Could not get connection statistics")
@@ -60,10 +102,15 @@ func (s *statsTracker) start(sessionSupplier *connectionManager, statsSupplier s
 
 			event := connectionstate.AppEventConnectionStatistics{
 				Stats:       stats,
-				UUID:        sessionSupplier.UUID(),
-				SessionInfo: sessionSupplier.Status(),
+				UUID:        session.UUID(),
+				SessionInfo: session.Status(),
 			}
-			s.bus.Publish(connectionstate.AppTopicConnectionStatistics, event)
+			if reportUntil := tick.Add(slack); !reportUntil.Before(nextReport) {
+				s.bus.Publish(connectionstate.AppTopicConnectionStatistics, event)
+				for !nextReport.After(reportUntil) {
+					nextReport = nextReport.Add(s.interval)
+				}
+			}
 			s.bus.Publish(connectionstate.AppTopicConnectionStatisticsOf(event.UUID), event)
 
 			s.mu.Lock()

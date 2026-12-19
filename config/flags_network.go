@@ -159,9 +159,11 @@ var (
 	}
 
 	// FlagStatsReportInterval is interval for consumer connection statistics reporting.
+	// Each connection's invoice payer still gets its connection's statistics at least every second;
+	// OpenVPN connections refresh their byte counts only every interval.
 	FlagStatsReportInterval = cli.DurationFlag{
 		Name:   "stats-report-interval",
-		Usage:  "Duration between syncing stats from the network interface with a node",
+		Usage:  "Duration between consumer connection statistics reports to the session history, quality reports and node state. Each connection's invoice payer still gets its statistics at least every second, but OpenVPN connections refresh their byte counts only every interval",
 		Value:  1 * time.Second,
 		Hidden: true,
 	}
