@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/pkg/errors"
+	"github.com/rs/zerolog/log"
 	"golang.zx2c4.com/wireguard/wgctrl"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 
@@ -40,6 +41,9 @@ type client struct {
 	iface      string
 	wgClient   *wgctrl.Client
 	dnsManager dns.Manager
+
+	deviceExists func(name string) bool
+	sudoExec     func(args ...string) error
 }
 
 // New creates new wireguard dvpn client.
@@ -51,6 +55,11 @@ func New() (*client, error) {
 	return &client{
 		wgClient:   wgClient,
 		dnsManager: dns.NewManager(),
+		deviceExists: func(name string) bool {
+			d, err := wgClient.Device(name)
+			return err == nil && d.Name == name
+		},
+		sudoExec: cmdutil.SudoExec,
 	}, nil
 }
 
@@ -186,21 +195,33 @@ func (c *client) PeerStats(string) (wgcfg.Stats, error) {
 }
 
 func (c *client) DestroyDevice(name string) error {
-	return cmdutil.SudoExec("ip", "link", "del", "dev", name)
+	return c.sudoExec("ip", "link", "del", "dev", name)
 }
 
+// up creates the WireGuard device iface and brings it up.
+//
+// The device is named after the connection's proxy port, and the connection
+// manager runs one connection per proxy port, so a device with this name that
+// already exists is not used by this process. It was left behind by a node that
+// was stopped before it could remove its devices, or by a removal that failed.
+// Reusing it would keep its old address and default route, and traffic could
+// leave with the previous session's source address. Remove it and start clean.
 func (c *client) up(iface string) error {
 	rollback := actionstack.NewActionStack()
-	if d, err := c.wgClient.Device(iface); err != nil || d.Name != iface {
-		if err := cmdutil.SudoExec("ip", "link", "add", "dev", iface, "type", "wireguard"); err != nil {
-			return err
+	if c.deviceExists(iface) {
+		log.Warn().Msgf("Removing leftover WireGuard interface %s", iface)
+		if err := c.DestroyDevice(iface); err != nil {
+			return fmt.Errorf("could not remove leftover interface %s: %w", iface, err)
 		}
+	}
+	if err := c.sudoExec("ip", "link", "add", "dev", iface, "type", "wireguard"); err != nil {
+		return err
 	}
 	rollback.Push(func() {
 		_ = c.DestroyDevice(iface)
 	})
 
-	if err := cmdutil.SudoExec("ip", "link", "set", "dev", iface, "up"); err != nil {
+	if err := c.sudoExec("ip", "link", "set", "dev", iface, "up"); err != nil {
 		rollback.Run()
 		return err
 	}
