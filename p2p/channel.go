@@ -179,6 +179,10 @@ type channel struct {
 	// upnpPortsRelease should be called to close mapped upnp ports when channel is closed.
 	upnpPortsRelease func()
 
+	// isPeerPacket, when set, lets the channel follow its peer to a new IP address once
+	// a packet from there passes it. See followPeer.
+	isPeerPacket func(packet []byte) bool
+
 	// stop is used to stop all running goroutines.
 	stop chan struct{}
 }
@@ -293,6 +297,10 @@ func (c *channel) remoteReadLoop(rc, pc *net.UDPConn) {
 			if addr.IP.Equal(latestPeerAddr.IP) && addr.Port != latestPeerAddr.Port {
 				log.Debug().Msgf("Peer port changed from %v to %v", latestPeerAddr, addr)
 				c.peer.updateAddr(addr)
+				latestPeerAddr = addr
+			} else if !addr.IP.Equal(latestPeerAddr.IP) && c.isPeerPacket != nil && c.isPeerPacket(buf[:n]) {
+				log.Info().Msgf("Peer moved from %v to %v", latestPeerAddr, addr)
+				c.movePeer(latestPeerAddr, addr)
 				latestPeerAddr = addr
 			}
 		}
@@ -500,11 +508,42 @@ func (c *channel) Close() error {
 		c.tr = nil
 	})
 
-	if err := router.RemoveExcludedIP(c.peer.remoteAddr.IP); err != nil {
+	if err := router.RemoveExcludedIP(c.peer.addr().IP); err != nil {
 		return err
 	}
 
 	return closeErr
+}
+
+// followPeer lets the channel follow its peer to a new IP address, as it follows it to
+// a new port on the same IP, once a packet from the new address proves that it came
+// from the peer. A consumer that the provider connected to by reverse connect uses it,
+// as the provider's NAT or IP may change while the consumer's address stays the same.
+func (c *channel) followPeer() error {
+	check, err := newPeerPacketCheck(c.privateKey, c.peer.publicKey)
+	if err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.isPeerPacket = check
+	return nil
+}
+
+// movePeer sends to the peer's new address from now on, and routes it around the tunnel
+// instead of the old one, as the excluded IP of the channel is its peer's IP.
+func (c *channel) movePeer(from, to *net.UDPAddr) {
+	if err := router.ExcludeIP(to.IP); err != nil {
+		log.Warn().Err(err).Msgf("Failed to exclude moved peer IP %s from default routes", to.IP)
+	}
+
+	c.peer.updateAddr(to)
+
+	if err := router.RemoveExcludedIP(from.IP); err != nil {
+		log.Warn().Err(err).Msgf("Failed to remove excluded peer IP %s", from.IP)
+	}
 }
 
 // Conn returns underlying channel's UDP connection.

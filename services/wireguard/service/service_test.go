@@ -18,22 +18,28 @@
 package service
 
 import (
+	"encoding/json"
 	"net"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/mysteriumnetwork/node/core/ip"
 	"github.com/mysteriumnetwork/node/core/policy/localcopy"
 	"github.com/mysteriumnetwork/node/core/service"
 	"github.com/mysteriumnetwork/node/core/service/servicestate"
 	"github.com/mysteriumnetwork/node/dns"
+	"github.com/mysteriumnetwork/node/eventbus"
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/market"
 	"github.com/mysteriumnetwork/node/nat"
+	"github.com/mysteriumnetwork/node/p2p"
 	wg "github.com/mysteriumnetwork/node/services/wireguard"
+	"github.com/mysteriumnetwork/node/services/wireguard/key"
+	"github.com/mysteriumnetwork/node/services/wireguard/resources"
 	"github.com/mysteriumnetwork/node/services/wireguard/wgcfg"
 )
 
@@ -127,6 +133,75 @@ func Test_Manager_ProviderConfig_FailsWhenSessionConfigIsInvalid(t *testing.T) {
 
 	assert.Nil(t, params)
 	assert.Error(t, err)
+}
+
+func Test_Manager_ProvideConfig_KeepsReverseConnectedSessionsAlive(t *testing.T) {
+	tests := []struct {
+		name          string
+		reverse       bool
+		wantKeepAlive int
+	}{
+		{name: "hole punched or forwarded port", wantKeepAlive: 0},
+		{name: "provider connected to the consumer", reverse: true, wantKeepAlive: reverseConnectKeepAlive},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			endpoint := &recordingConnectionEndpoint{}
+			manager := newManagerStub(pubIP, outIP, country)
+			manager.connEndpointFactory = func() (wg.ConnectionEndpoint, error) { return endpoint, nil }
+			manager.resourcesAllocator = resources.NewAllocator(nil, GetOptions().Subnet)
+			manager.eventBus = eventbus.New()
+			manager.sessionCleanup = map[string]func(){}
+			manager.serviceInstance = service.NewInstance(identity.FromAddress("0x1"), "", nil, market.ServiceProposal{}, servicestate.Running, nil, localcopy.NewRepository(), nil)
+
+			conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+			require.NoError(t, err)
+			var remoteConn p2p.ServiceConn = conn
+			if tt.reverse {
+				remoteConn = reverseConnectedConn{conn}
+			}
+
+			privateKey, err := key.GeneratePrivateKey()
+			require.NoError(t, err)
+			publicKey, err := key.PrivateKeyToPublicKey(privateKey)
+			require.NoError(t, err)
+			sessionConfig, err := json.Marshal(wg.ConsumerConfig{PublicKey: publicKey})
+			require.NoError(t, err)
+
+			params, err := manager.ProvideConfig("session", sessionConfig, remoteConn)
+			require.NoError(t, err)
+			defer params.SessionDestroyCallback()
+
+			peer := endpoint.providerConfig.Peer
+			assert.Equal(t, tt.wantKeepAlive, peer.KeepAlivePeriodSeconds)
+			// A peer endpoint would make WireGuard clients route all traffic to the consumer.
+			assert.Nil(t, peer.Endpoint)
+			assert.Equal(t, conn.LocalAddr().(*net.UDPAddr).Port, endpoint.providerConfig.ListenPort)
+		})
+	}
+}
+
+type reverseConnectedConn struct {
+	*net.UDPConn
+}
+
+func (reverseConnectedConn) ReverseConnected() bool { return true }
+
+type recordingConnectionEndpoint struct {
+	mockConnectionEndpoint
+	providerConfig wgcfg.DeviceConfig
+}
+
+func (e *recordingConnectionEndpoint) StartProviderMode(_ string, config wgcfg.DeviceConfig) error {
+	e.providerConfig = config
+	return nil
+}
+
+func (e *recordingConnectionEndpoint) Config() (wg.ServiceConfig, error) {
+	var config wg.ServiceConfig
+	config.Consumer.IPAddress = e.providerConfig.Subnet
+	return config, nil
 }
 
 // usually time.Sleep call gives a chance for other goroutines to kick in important when testing async code

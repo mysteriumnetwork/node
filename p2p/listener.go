@@ -92,6 +92,8 @@ type p2pConnectConfig struct {
 	upnpPortsRelease func()
 	start            nat.StartPorts
 	peerID           identity.Identity
+	// reverseConnect is set when the provider connects to the consumer, see reverse_connect.go.
+	reverseConnect bool
 }
 
 func (c *p2pConnectConfig) peerIP() string {
@@ -161,7 +163,21 @@ func (m *listener) Listen(providerID identity.Identity, serviceType string, chan
 		ctx, cancel := context.WithCancel(context.Background())
 
 		var conn1, conn2 ServiceConn
-		if config.start != nil {
+		if config.reverseConnect {
+			traceDial := config.tracer.StartStage("Provider P2P dial (reverse)")
+			log.Debug().Msgf("Connecting to consumer using ports %v:%v", config.localPorts, config.peerPorts)
+
+			conns, err := reverseConnectToConsumer(ctx, config.peerIP(), config.peerPorts, config.localPorts, config.privateKey, config.peerPubKey)
+			if err != nil {
+				log.Err(err).Msg("Could not connect to consumer")
+				cancel()
+				return
+			}
+
+			conn1 = conns[0]
+			conn2 = reverseServiceConn{conns[1]}
+			config.tracer.EndStage(traceDial)
+		} else if config.start != nil {
 			traceDial := config.tracer.StartStage("Provider P2P dial (preparation)")
 			log.Debug().Msgf("Pinging consumer using ports %v:%v initial ttl: %v", config.localPorts, config.peerPorts, 1)
 
@@ -307,7 +323,23 @@ func (m *listener) providerStartConfigExchange(providerID identity.Identity, ser
 		Compatibility: compat.Compatibility,
 	}
 
-	if serviceType != "quic_scraping" {
+	if peerExchangeMsg.GetReverseConnect() && reverseConnectSupported(serviceType) {
+		publicIP, localPorts, err := m.prepareReversePorts(tracer)
+		if err == nil {
+			p2pConnConfig.publicIP = publicIP
+			p2pConnConfig.localPorts = localPorts
+			p2pConnConfig.publicPorts = localPorts
+			p2pConnConfig.reverseConnect = true
+
+			config.PublicIP = publicIP
+			config.Ports = intToInt32Slice(localPorts)
+			config.ReverseConnect = true
+		} else {
+			log.Warn().Err(err).Msg("Could not prepare ports for reverse connect, connecting as before")
+		}
+	}
+
+	if serviceType != "quic_scraping" && !p2pConnConfig.reverseConnect {
 		publicIP, localPorts, portsRelease, start, err := m.prepareLocalPorts(providerID.Address, tracer)
 		if err != nil {
 			return fmt.Errorf("could not prepare ports: %w", err)
@@ -343,6 +375,25 @@ func (m *listener) providerStartConfigExchange(providerID identity.Identity, ser
 		return fmt.Errorf("could not publish message via broker: %w", err)
 	}
 	return nil
+}
+
+// prepareReversePorts acquires ports for connections to a consumer that accepts
+// inbound UDP, see reverse_connect.go.
+func (m *listener) prepareReversePorts(tracer *trace.Tracer) (string, []int, error) {
+	trace := tracer.StartStage("Provider P2P exchange (reverse ports)")
+	defer tracer.EndStage(trace)
+
+	publicIP, err := m.ipResolver.GetPublicIP()
+	if err != nil {
+		return "", nil, fmt.Errorf("could not get public IP: %w", err)
+	}
+
+	ports, err := nat.ReversePorts()
+	if err != nil {
+		return "", nil, fmt.Errorf("could not acquire ports: %w", err)
+	}
+
+	return publicIP, ports, nil
 }
 
 // prepareLocalPorts acquires ports for p2p connections. It tries to acquire only
@@ -421,6 +472,7 @@ func (m *listener) providerAckConfigExchange(msg *nats_lib.Msg) (*p2pConnectConf
 		upnpPortsRelease: config.upnpPortsRelease,
 		start:            config.start,
 		peerID:           config.peerID,
+		reverseConnect:   config.reverseConnect,
 	}, nil
 }
 

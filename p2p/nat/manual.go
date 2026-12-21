@@ -20,7 +20,6 @@ package nat
 import (
 	"github.com/rs/zerolog/log"
 
-	"github.com/mysteriumnetwork/node/config"
 	"github.com/mysteriumnetwork/node/core/port"
 )
 
@@ -30,17 +29,7 @@ type manualPort struct {
 
 // NewManualPortProvider creates new instance of the manual port provider.
 func NewManualPortProvider() PortProvider {
-	udpPortRange, err := port.ParseRange(config.GetString(config.FlagUDPListenPorts))
-	if err != nil {
-		log.Warn().Err(err).Msg("Failed to parse UDP listen port range, using default value")
-
-		udpPortRange, err = port.ParseRange("10000:60000")
-		if err != nil {
-			panic(err) // This must never happen.
-		}
-	}
-
-	return &manualPort{port.NewFixedRangePool(udpPortRange)}
+	return &manualPort{udpPortPool()}
 }
 
 func (mp *manualPort) PreparePorts() (ports []int, release func(), start StartPorts, err error) {

@@ -11,6 +11,9 @@ message P2PSignedMsg {
 message P2PConfigExchangeMsg {
     string publicKey = 1; // Public key field which is send from both provider and consumer.
     bytes configCiphertext = 2; // Encrypted P2PConnectConfig data.
+    // Set by a consumer that accepts inbound UDP on its public IP: it asks the provider
+    // to connect to it instead of NAT hole punching. Providers that do not know the field ignore it.
+    bool reverseConnect = 3;
 }
 
 message P2PConnectConfig {
@@ -18,6 +21,8 @@ message P2PConnectConfig {
     repeated int32 ports = 2;
     int32 compatibility = 3;
     string url = 4;
+    // Set by a provider that will connect to the consumer, in reply to a consumer asking for it.
+    bool reverseConnect = 5;
 }
 
 message P2PKeepAlivePing {
