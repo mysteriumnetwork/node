@@ -21,9 +21,6 @@ import (
 	"context"
 	"net"
 
-	"github.com/rs/zerolog/log"
-
-	"github.com/mysteriumnetwork/node/config"
 	"github.com/mysteriumnetwork/node/core/port"
 	"github.com/mysteriumnetwork/node/eventbus"
 	"github.com/mysteriumnetwork/node/nat/traversal"
@@ -39,18 +36,8 @@ type natHolePunchingPort struct {
 
 // NewNATHolePunchingPortProvider creates new instance of the NAT hole punching port provider.
 func NewNATHolePunchingPortProvider() PortProvider {
-	udpPortRange, err := port.ParseRange(config.GetString(config.FlagUDPListenPorts))
-	if err != nil {
-		log.Warn().Err(err).Msg("Failed to parse UDP listen port range, using default value")
-
-		udpPortRange, err = port.ParseRange("10000:60000")
-		if err != nil {
-			panic(err) // This must never happen.
-		}
-	}
-
 	return &natHolePunchingPort{
-		pool:   port.NewFixedRangePool(udpPortRange),
+		pool:   udpPortPool(),
 		pinger: traversal.NewPinger(traversal.DefaultPingConfig(), eventbus.New()),
 	}
 }

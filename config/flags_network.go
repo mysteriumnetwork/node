@@ -144,6 +144,12 @@ var (
 		Usage: "Range of UDP listen ports used for connections",
 		Value: "10000:60000",
 	}
+	// FlagReverseConnect asks providers to connect to this consumer instead of NAT hole punching.
+	FlagReverseConnect = cli.BoolFlag{
+		Name:  "p2p.reverse-connect",
+		Usage: "Ask providers to connect to this consumer instead of NAT hole punching, for every service but OpenVPN and QUIC. Enable it only when this host has a public IP and accepts inbound UDP on the udp.ports range. Providers that do not support it connect as before",
+		Value: false,
+	}
 	// FlagTraversal order of NAT traversal methods to be used for providing service.
 	FlagTraversal = cli.StringFlag{
 		Name:  "traversal",
@@ -198,6 +204,7 @@ func RegisterFlagsNetwork(flags *[]cli.Flag) {
 		&FlagSTUNservers,
 		&FlagLocalServiceDiscovery,
 		&FlagUDPListenPorts,
+		&FlagReverseConnect,
 		&FlagTraversal,
 		&FlagPortCheckServers,
 		&FlagStatsReportInterval,
@@ -225,6 +232,7 @@ func ParseFlagsNetwork(ctx *cli.Context) {
 	Current.ParseStringSliceFlag(ctx, FlagSTUNservers)
 	Current.ParseBoolFlag(ctx, FlagLocalServiceDiscovery)
 	Current.ParseStringFlag(ctx, FlagUDPListenPorts)
+	Current.ParseBoolFlag(ctx, FlagReverseConnect)
 	Current.ParseStringFlag(ctx, FlagTraversal)
 	Current.ParseStringFlag(ctx, FlagPortCheckServers)
 	Current.ParseDurationFlag(ctx, FlagStatsReportInterval)

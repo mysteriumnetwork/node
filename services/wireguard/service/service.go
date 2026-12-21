@@ -45,6 +45,13 @@ import (
 	"github.com/mysteriumnetwork/node/utils/netutil"
 )
 
+// reverseConnectKeepAlive is the keepalive period, in seconds, of a session whose consumer
+// accepts inbound UDP and was connected to by the provider. The keepalives keep the
+// provider's NAT mapping open while the session is idle, and as the consumer's address
+// stays the same, they reach the consumer after the provider's NAT or IP changes, which
+// lets the consumer's WireGuard follow the provider to its new address.
+const reverseConnectKeepAlive = 25
+
 // NewManager creates new instance of Wireguard service
 func NewManager(
 	ipResolver ip.Resolver,
@@ -109,7 +116,11 @@ func (m *Manager) ProvideConfig(sessionID string, sessionConfig json.RawMessage,
 
 	remoteConn.Close()
 	listenPort := remoteConn.LocalAddr().(*net.UDPAddr).Port
-	providerConfig, err := m.createProviderConfig(listenPort, consumerConfig.PublicKey)
+	keepAlive := 0
+	if p2p.IsReverseConnected(remoteConn) {
+		keepAlive = reverseConnectKeepAlive
+	}
+	providerConfig, err := m.createProviderConfig(listenPort, consumerConfig.PublicKey, keepAlive)
 	if err != nil {
 		return nil, fmt.Errorf("could not create provider mode wg config: %w", err)
 	}
@@ -203,7 +214,7 @@ func (m *Manager) ProvideConfig(sessionID string, sessionConfig json.RawMessage,
 	return &service.ConfigParams{SessionServiceConfig: config, SessionDestroyCallback: destroy}, nil
 }
 
-func (m *Manager) createProviderConfig(listenPort int, peerPublicKey string) (wgcfg.DeviceConfig, error) {
+func (m *Manager) createProviderConfig(listenPort int, peerPublicKey string, keepAlivePeriodSeconds int) (wgcfg.DeviceConfig, error) {
 	network, err := m.resourcesAllocator.AllocateIPNet()
 	if err != nil {
 		return wgcfg.DeviceConfig{}, errors.Wrap(err, "could not allocate provider IP NET")
@@ -225,9 +236,10 @@ func (m *Manager) createProviderConfig(listenPort int, peerPublicKey string) (wg
 		Peer: wgcfg.Peer{
 			PublicKey: peerPublicKey,
 			// Peer endpoint is set automatically by wg once client does handshake.
+			// Keepalives start then too.
 			Endpoint:               nil,
 			AllowedIPs:             []string{"0.0.0.0/0", "::/0"},
-			KeepAlivePeriodSeconds: 0,
+			KeepAlivePeriodSeconds: keepAlivePeriodSeconds,
 		},
 		ReplacePeers: true,
 	}, nil

@@ -17,6 +17,13 @@
 
 package nat
 
+import (
+	"github.com/rs/zerolog/log"
+
+	"github.com/mysteriumnetwork/node/config"
+	"github.com/mysteriumnetwork/node/core/port"
+)
+
 const (
 	// AppTopicNATTraversalMethod represent NAT traversal method topic.
 	AppTopicNATTraversalMethod = "NAT-traversal-method"
@@ -30,4 +37,19 @@ type NATTraversalMethod struct {
 	Identity string
 	Method   string
 	Success  bool
+}
+
+// udpPortPool returns a pool of the UDP ports set by the udp.ports flag.
+func udpPortPool() *port.Pool {
+	udpPortRange, err := port.ParseRange(config.GetString(config.FlagUDPListenPorts))
+	if err != nil {
+		log.Warn().Err(err).Msg("Failed to parse UDP listen port range, using default value")
+
+		udpPortRange, err = port.ParseRange("10000:60000")
+		if err != nil {
+			panic(err) // This must never happen.
+		}
+	}
+
+	return port.NewFixedRangePool(udpPortRange)
 }
