@@ -26,15 +26,15 @@ import (
 )
 
 func TestTokenParsing(t *testing.T) {
-	token, err := TokenFromContext(&gin.Context{Request: &http.Request{}})
+	token, err := TokenFromContext(&gin.Context{Request: &http.Request{}}, "token_test")
 	assert.NoError(t, err)
 	assert.Empty(t, token)
 
-	token, err = TokenFromContext(&gin.Context{Request: &http.Request{Header: map[string][]string{"Authorization": {"Bearer 123"}}}})
+	token, err = TokenFromContext(&gin.Context{Request: &http.Request{Header: map[string][]string{"Authorization": {"Bearer 123"}}}}, "token_test")
 	assert.NoError(t, err)
 	assert.Equal(t, "123", token)
 
-	token, err = TokenFromContext(&gin.Context{Request: &http.Request{Header: map[string][]string{"Cookie": {"token=321"}}}})
+	token, err = TokenFromContext(&gin.Context{Request: &http.Request{Header: map[string][]string{"Cookie": {"token_test=321"}}}}, "token_test")
 	assert.NoError(t, err)
 	assert.Equal(t, "321", token)
 }

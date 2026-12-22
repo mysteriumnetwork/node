@@ -44,6 +44,7 @@ type Server struct {
 
 type jwtAuthenticator interface {
 	ValidateToken(token string) (bool, error)
+	CookieName() string
 }
 
 var corsConfig = cors.Config{

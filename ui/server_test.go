@@ -33,6 +33,8 @@ import (
 type jwtAuth struct {
 }
 
+func (j *jwtAuth) CookieName() string { return "token_test" }
+
 func (j *jwtAuth) ValidateToken(token string) (bool, error) {
 	return false, nil
 }

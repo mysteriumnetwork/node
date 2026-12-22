@@ -41,6 +41,7 @@ type authenticationAPI struct {
 
 type jwtAuthenticator interface {
 	CreateToken(username string) (auth.JWT, error)
+	CookieName() string
 }
 
 type authenticator interface {
@@ -137,7 +138,7 @@ func (api *authenticationAPI) Login(c *gin.Context) {
 	response := contract.NewAuthResponse(jwtToken)
 
 	http.SetCookie(c.Writer, &http.Cookie{
-		Name:     auth.JWTCookieName,
+		Name:     api.jwtAuthenticator.CookieName(),
 		Value:    jwtToken.Token,
 		Expires:  jwtToken.ExpirationTime,
 		HttpOnly: true,
@@ -216,7 +217,7 @@ func (api *authenticationAPI) LoginMystnodesWithGrant(c *gin.Context) {
 	response := contract.NewAuthResponse(jwtToken)
 
 	http.SetCookie(c.Writer, &http.Cookie{
-		Name:     auth.JWTCookieName,
+		Name:     api.jwtAuthenticator.CookieName(),
 		Value:    jwtToken.Token,
 		Expires:  jwtToken.ExpirationTime,
 		HttpOnly: true,
@@ -236,7 +237,7 @@ func (api *authenticationAPI) LoginMystnodesWithGrant(c *gin.Context) {
 //	    description: Logged out successfully
 func (api *authenticationAPI) Logout(c *gin.Context) {
 	http.SetCookie(c.Writer, &http.Cookie{
-		Name:     auth.JWTCookieName,
+		Name:     api.jwtAuthenticator.CookieName(),
 		Value:    "",
 		Expires:  time.Unix(0, 0),
 		MaxAge:   0,

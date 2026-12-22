@@ -18,6 +18,9 @@
 package auth
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
@@ -27,6 +30,7 @@ import (
 // JWTAuthenticator contains JWT handling methods
 type JWTAuthenticator struct {
 	encryptionKey []byte
+	cookieName    string
 }
 
 // JWT contains token details
@@ -38,8 +42,12 @@ type JWT struct {
 // JWTEncryptionKey contains the encryption key for JWT
 type JWTEncryptionKey []byte
 
-// JWTCookieName name of the cookie JWT token is stored in
-const JWTCookieName string = "token"
+// JWTCookieNamePrefix is the start of the name of the cookie the JWT token is stored in.
+// The full name is unique per node, see CookieName.
+const JWTCookieNamePrefix string = "token_"
+
+// cookieNameLabel separates the cookie-name derivation from any other use of the key.
+const cookieNameLabel = "tequilapi cookie name"
 
 type jwtClaims struct {
 	Username string `json:"username"`
@@ -51,7 +59,8 @@ const expiresIn = 48 * time.Hour
 // NewJWTAuthenticator creates a new JWT authentication instance
 func NewJWTAuthenticator(encryptionKey JWTEncryptionKey) *JWTAuthenticator {
 	auth := &JWTAuthenticator{
-		encryptionKey,
+		encryptionKey: encryptionKey,
+		cookieName:    cookieNameForKey(encryptionKey),
 	}
 
 	return auth
@@ -92,6 +101,23 @@ func (jwtAuth *JWTAuthenticator) ValidateToken(token string) (bool, error) {
 	}
 
 	return true, nil
+}
+
+// CookieName returns the name of the cookie this node keeps its login token in.
+//
+// Browsers scope cookies per host, not per port. Two nodes opened through the same
+// host (e.g. Docker port mappings 4449 and 4450 on one machine) would otherwise
+// overwrite each other's login cookie. The name is derived from the node's own JWT
+// key, so it is unique per node and stable across restarts, and reveals nothing
+// about the key.
+func (jwtAuth *JWTAuthenticator) CookieName() string {
+	return jwtAuth.cookieName
+}
+
+func cookieNameForKey(key []byte) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(cookieNameLabel))
+	return JWTCookieNamePrefix + hex.EncodeToString(mac.Sum(nil)[:4])
 }
 
 func (jwtAuth *JWTAuthenticator) getExpirationTime() time.Time {
