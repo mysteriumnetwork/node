@@ -75,6 +75,9 @@ func NewManager(
 		connEndpointFactory: func() (wg.ConnectionEndpoint, error) {
 			return endpoint.NewConnectionEndpoint(resourcesAllocator, wgClientFactory)
 		},
+		shaperFactory: func() shaper.Shaper {
+			return shaper.New(eventBus)
+		},
 		country:        country,
 		sessionCleanup: map[string]func(){},
 	}
@@ -94,6 +97,7 @@ type Manager struct {
 	dnsProxy *dns.Proxy
 
 	connEndpointFactory func() (wg.ConnectionEndpoint, error)
+	shaperFactory       func() shaper.Shaper
 
 	ipResolver ip.Resolver
 
@@ -165,7 +169,7 @@ func (m *Manager) ProvideConfig(sessionID string, sessionConfig json.RawMessage,
 	go statsPublisher.start(sessionID, conn)
 
 	ifaceName := conn.InterfaceName()
-	s := shaper.New(m.eventBus)
+	s := m.shaperFactory()
 	err = s.Start(ifaceName)
 	if err != nil {
 		log.Error().Err(err).Msg("Could not start traffic shaper")
