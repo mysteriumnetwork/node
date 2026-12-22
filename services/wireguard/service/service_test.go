@@ -31,6 +31,7 @@ import (
 	"github.com/mysteriumnetwork/node/core/policy/localcopy"
 	"github.com/mysteriumnetwork/node/core/service"
 	"github.com/mysteriumnetwork/node/core/service/servicestate"
+	"github.com/mysteriumnetwork/node/core/shaper"
 	"github.com/mysteriumnetwork/node/dns"
 	"github.com/mysteriumnetwork/node/eventbus"
 	"github.com/mysteriumnetwork/node/identity"
@@ -239,9 +240,16 @@ func newManagerStub(pub, out, country string) *Manager {
 		connEndpointFactory: func() (wg.ConnectionEndpoint, error) {
 			return connectionEndpointStub, nil
 		},
-		dnsProxy: dns.NewProxy("", 0, dnsHandler),
+		// The real shaper runs sudo tc on Linux, even with shaping disabled.
+		shaperFactory: func() shaper.Shaper { return noopShaper{} },
+		dnsProxy:      dns.NewProxy("", 0, dnsHandler),
 	}
 }
+
+type noopShaper struct{}
+
+func (noopShaper) Start(string) error { return nil }
+func (noopShaper) Clear(string)       {}
 
 type serviceFake struct{}
 
