@@ -1128,8 +1128,8 @@ github.com/mysteriumnetwork/feedback v1.3.2/go.mod h1:g8PD0Gl5UVIFt3N159ohJUmBnG
 github.com/mysteriumnetwork/go-ci v0.0.0-20200121125840-b99aac3d815c/go.mod h1:GlJmsQDFyRmV9psEs/Mt/humLALu8xmZ7blXQ6Rc9Rs=
 github.com/mysteriumnetwork/go-ci v0.0.0-20220711082519-1245471bae0d h1:IejX10D2zdFwidh09Gy7L37BHfvc2ckgLrHXadLvzTA=
 github.com/mysteriumnetwork/go-ci v0.0.0-20220711082519-1245471bae0d/go.mod h1:FdrIqN3Z27igwo8A4aKZcmds7q894iGcdUIPz0+vOXY=
-github.com/mysteriumnetwork/go-dvpn-web/v3 v3.1.1 h1:JevI8+9bR5fm770bZmGoa8+eyw+AzUTa1dozmji1BwM=
-github.com/mysteriumnetwork/go-dvpn-web/v3 v3.1.1/go.mod h1:wQbtTbbo5Lby6PSoe1u7oiqX2JUIhECa18RCN6kTBBY=
+github.com/mysteriumnetwork/go-dvpn-web/v3 v3.1.2 h1:xTpRvWlGME6SVzd2edvRskcWvVFTF0ITeAvmPRdEYJU=
+github.com/mysteriumnetwork/go-dvpn-web/v3 v3.1.2/go.mod h1:wQbtTbbo5Lby6PSoe1u7oiqX2JUIhECa18RCN6kTBBY=
 github.com/mysteriumnetwork/go-openvpn v0.0.23 h1:6BKoTwU9CpJL/Na9M9a0uaelAaVIo/XZPDpElfzFjxM=
 github.com/mysteriumnetwork/go-openvpn v0.0.23/go.mod h1:YDjnxC/3sGNecq/f6GM0BGz7nnGPTPIGtQjHaoLf8UE=
 github.com/mysteriumnetwork/go-rest v0.3.1 h1:zWyeW08ZVm9pWfjBrnq6SYZxoqc8kqzkr3eAbgZqr50=
