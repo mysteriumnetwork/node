@@ -115,3 +115,66 @@ func TestJWT_TokensOfOlderVersionsAreInvalid(t *testing.T) {
 
 	assertInvalid(t, jwtAuth, JWT{Token: old})
 }
+
+func TestJWT_Renew(t *testing.T) {
+	_, jwtAuth := newTestAuth(t, t.TempDir())
+	key, err := jwtAuth.signingKey()
+	require.NoError(t, err)
+
+	for _, test := range []struct {
+		name           string
+		loginAgo       time.Duration
+		expiresIn      time.Duration
+		renewedExpires time.Duration // 0 if the token must not be renewed
+	}{
+		{name: "just issued", loginAgo: 0, expiresIn: time.Hour},
+		{name: "used within 5 minutes", loginAgo: 4 * time.Minute, expiresIn: 56 * time.Minute},
+		{name: "used later", loginAgo: 10 * time.Minute, expiresIn: 50 * time.Minute, renewedExpires: time.Hour},
+		{name: "about to expire", loginAgo: 3 * time.Hour, expiresIn: time.Minute, renewedExpires: time.Hour},
+		{name: "close to the limit", loginAgo: 5*time.Hour + 30*time.Minute, expiresIn: 10 * time.Minute, renewedExpires: 30 * time.Minute},
+		{name: "reached the limit", loginAgo: 5*time.Hour + 30*time.Minute, expiresIn: 30 * time.Minute},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			now := time.Now()
+			loginAt := now.Add(-test.loginAgo)
+			token, err := signToken(key, testUser, loginAt, now.Add(test.expiresIn))
+			require.NoError(t, err)
+
+			renewed, err := jwtAuth.RenewToken(token.Token)
+			require.NoError(t, err)
+
+			if test.renewedExpires == 0 {
+				assert.Nil(t, renewed)
+				return
+			}
+			require.NotNil(t, renewed)
+			assertValid(t, jwtAuth, *renewed)
+			assert.WithinDuration(t, now.Add(test.renewedExpires), renewed.ExpirationTime, 2*time.Second)
+
+			claims, err := parseToken(key, renewed.Token)
+			require.NoError(t, err)
+			assert.Equal(t, testUser, claims.Username)
+			assert.Equal(t, loginAt.Unix(), claims.LoginAt.Unix(), "renewing must not move the login time")
+		})
+	}
+}
+
+func TestJWT_RenewRefusesInvalidTokens(t *testing.T) {
+	authenticator, jwtAuth := newTestAuth(t, t.TempDir())
+	require.NoError(t, authenticator.manager.SetPassword("old"))
+	key, err := jwtAuth.signingKey()
+	require.NoError(t, err)
+
+	expired, err := signToken(key, testUser, time.Now().Add(-2*time.Hour), time.Now().Add(-time.Minute))
+	require.NoError(t, err)
+	renewed, err := jwtAuth.RenewToken(expired.Token)
+	assert.Error(t, err)
+	assert.Nil(t, renewed)
+
+	token, err := signToken(key, testUser, time.Now().Add(-time.Hour), time.Now().Add(time.Minute))
+	require.NoError(t, err)
+	require.NoError(t, authenticator.ChangePassword(testUser, "old", "new"))
+	renewed, err = jwtAuth.RenewToken(token.Token)
+	assert.Error(t, err)
+	assert.Nil(t, renewed)
+}

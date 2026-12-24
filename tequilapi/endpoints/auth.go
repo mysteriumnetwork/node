@@ -274,14 +274,7 @@ func (api *authenticationAPI) ChangePassword(c *gin.Context) {
 }
 
 func writeTokenWithCookie(c *gin.Context, jwtToken auth.JWT) {
-	http.SetCookie(c.Writer, &http.Cookie{
-		Name:     auth.JWTCookieName,
-		Value:    jwtToken.Token,
-		Expires:  jwtToken.ExpirationTime,
-		HttpOnly: true,
-		Secure:   false,
-		Path:     "/",
-	})
+	http.SetCookie(c.Writer, jwtToken.Cookie())
 	utils.WriteAsJSON(contract.NewAuthResponse(jwtToken), c.Writer)
 }
 

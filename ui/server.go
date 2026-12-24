@@ -29,6 +29,7 @@ import (
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 	godvpnweb "github.com/mysteriumnetwork/go-dvpn-web/v3"
+	"github.com/mysteriumnetwork/node/core/auth"
 	"github.com/mysteriumnetwork/node/requests"
 	"github.com/mysteriumnetwork/node/ui/discovery"
 	"github.com/rs/zerolog/log"
@@ -44,6 +45,7 @@ type Server struct {
 
 type jwtAuthenticator interface {
 	ValidateToken(token string) (bool, error)
+	RenewToken(token string) (*auth.JWT, error)
 }
 
 var corsConfig = cors.Config{

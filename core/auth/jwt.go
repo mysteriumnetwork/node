@@ -20,6 +20,7 @@ package auth
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"net/http"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
@@ -42,6 +43,18 @@ type JWT struct {
 	ExpirationTime time.Time
 }
 
+// Cookie returns the cookie which keeps the token in a browser.
+func (token JWT) Cookie() *http.Cookie {
+	return &http.Cookie{
+		Name:     JWTCookieName,
+		Value:    token.Token,
+		Expires:  token.ExpirationTime,
+		HttpOnly: true,
+		Secure:   false,
+		Path:     "/",
+	}
+}
+
 // JWTEncryptionKey contains the encryption key for JWT
 type JWTEncryptionKey []byte
 
@@ -49,11 +62,19 @@ type JWTEncryptionKey []byte
 const JWTCookieName string = "token"
 
 type jwtClaims struct {
-	Username string `json:"username"`
+	Username string           `json:"username"`
+	LoginAt  *jwt.NumericDate `json:"login_at,omitempty"`
 	jwt.RegisteredClaims
 }
 
-const expiresIn = time.Hour
+const (
+	// expiresIn is how long a token is valid without being renewed.
+	expiresIn = time.Hour
+	// maxSessionAge is how long after the login its token can be renewed.
+	maxSessionAge = 6 * time.Hour
+	// renewAfter avoids a new token on every request.
+	renewAfter = 5 * time.Minute
+)
 
 // NewJWTAuthenticator creates a new JWT authentication instance
 func NewJWTAuthenticator(encryptionKey JWTEncryptionKey, passwords passwordHashProvider) *JWTAuthenticator {
@@ -65,21 +86,69 @@ func NewJWTAuthenticator(encryptionKey JWTEncryptionKey, passwords passwordHashP
 
 // CreateToken creates a new JWT token
 func (jwtAuth *JWTAuthenticator) CreateToken(username string) (JWT, error) {
-	expirationTime := jwtAuth.getExpirationTime()
-	claims := &jwtClaims{
-		Username: username,
-		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(expirationTime),
-		},
-	}
-
 	key, err := jwtAuth.signingKey()
 	if err != nil {
 		return JWT{}, err
 	}
 
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	tokenString, err := token.SignedString(key)
+	now := time.Now()
+	return signToken(key, username, now, sessionExpiration(now, now))
+}
+
+// ValidateToken validates a JWT token
+func (jwtAuth *JWTAuthenticator) ValidateToken(token string) (bool, error) {
+	key, err := jwtAuth.signingKey()
+	if err != nil {
+		return false, err
+	}
+
+	if _, err := parseToken(key, token); err != nil {
+		return false, err
+	}
+
+	return true, nil
+}
+
+// RenewToken returns a token with a later expiration for the same login, or nil if it is too early to renew it
+// or the login has reached its maximum age.
+func (jwtAuth *JWTAuthenticator) RenewToken(token string) (*JWT, error) {
+	// The new token has to be signed with the key which validated the old one: the password may change in between.
+	key, err := jwtAuth.signingKey()
+	if err != nil {
+		return nil, err
+	}
+
+	claims, err := parseToken(key, token)
+	if err != nil {
+		return nil, err
+	}
+	if claims.LoginAt == nil || claims.ExpiresAt == nil {
+		return nil, nil
+	}
+
+	expirationTime := sessionExpiration(claims.LoginAt.Time, time.Now())
+	if expirationTime.Sub(claims.ExpiresAt.Time) < renewAfter {
+		return nil, nil
+	}
+
+	renewed, err := signToken(key, claims.Username, claims.LoginAt.Time, expirationTime)
+	if err != nil {
+		return nil, err
+	}
+
+	return &renewed, nil
+}
+
+func signToken(key []byte, username string, loginAt, expirationTime time.Time) (JWT, error) {
+	claims := &jwtClaims{
+		Username: username,
+		LoginAt:  jwt.NewNumericDate(loginAt),
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(expirationTime),
+		},
+	}
+
+	tokenString, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(key)
 	if err != nil {
 		return JWT{}, err
 	}
@@ -87,27 +156,30 @@ func (jwtAuth *JWTAuthenticator) CreateToken(username string) (JWT, error) {
 	return JWT{Token: tokenString, ExpirationTime: expirationTime}, nil
 }
 
-// ValidateToken validates a JWT token
-func (jwtAuth *JWTAuthenticator) ValidateToken(token string) (bool, error) {
+func parseToken(key []byte, token string) (*jwtClaims, error) {
 	claims := &jwtClaims{}
-
-	key, err := jwtAuth.signingKey()
-	if err != nil {
-		return false, err
-	}
 
 	tkn, err := jwt.ParseWithClaims(token, claims, func(token *jwt.Token) (interface{}, error) {
 		return key, nil
 	})
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 
 	if tkn == nil || !tkn.Valid {
-		return false, errors.New("invalid JWT token")
+		return nil, errors.New("invalid JWT token")
 	}
 
-	return true, nil
+	return claims, nil
+}
+
+func sessionExpiration(loginAt, now time.Time) time.Time {
+	expirationTime, limit := now.Add(expiresIn), loginAt.Add(maxSessionAge)
+	if limit.Before(expirationTime) {
+		return limit
+	}
+
+	return expirationTime
 }
 
 // signingKey depends on the current password, so changing the password invalidates all tokens issued before.
@@ -121,8 +193,4 @@ func (jwtAuth *JWTAuthenticator) signingKey() ([]byte, error) {
 	mac.Write([]byte(passwordHash))
 
 	return mac.Sum(nil), nil
-}
-
-func (jwtAuth *JWTAuthenticator) getExpirationTime() time.Time {
-	return time.Now().Add(expiresIn)
 }
