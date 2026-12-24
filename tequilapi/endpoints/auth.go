@@ -134,17 +134,7 @@ func (api *authenticationAPI) Login(c *gin.Context) {
 		return
 	}
 
-	response := contract.NewAuthResponse(jwtToken)
-
-	http.SetCookie(c.Writer, &http.Cookie{
-		Name:     auth.JWTCookieName,
-		Value:    jwtToken.Token,
-		Expires:  jwtToken.ExpirationTime,
-		HttpOnly: true,
-		Secure:   false,
-		Path:     "/",
-	})
-	utils.WriteAsJSON(response, c.Writer)
+	writeTokenWithCookie(c, jwtToken)
 }
 
 // swagger:operation GET /auth/login-mystnodes SSO LoginMystnodesInit
@@ -213,17 +203,7 @@ func (api *authenticationAPI) LoginMystnodesWithGrant(c *gin.Context) {
 		return
 	}
 
-	response := contract.NewAuthResponse(jwtToken)
-
-	http.SetCookie(c.Writer, &http.Cookie{
-		Name:     auth.JWTCookieName,
-		Value:    jwtToken.Token,
-		Expires:  jwtToken.ExpirationTime,
-		HttpOnly: true,
-		Secure:   false,
-		Path:     "/",
-	})
-	utils.WriteAsJSON(response, c.Writer)
+	writeTokenWithCookie(c, jwtToken)
 }
 
 // swagger:operation DELETE /auth/logout Authentication Logout
@@ -250,7 +230,7 @@ func (api *authenticationAPI) Logout(c *gin.Context) {
 //
 //	---
 //	summary: Change password
-//	description: Changes user password
+//	description: Changes user password, invalidates all auth tokens and sets cookie with a new one
 //	parameters:
 //	  - in: body
 //	    name: body
@@ -259,6 +239,8 @@ func (api *authenticationAPI) Logout(c *gin.Context) {
 //	responses:
 //	  200:
 //	    description: Password changed successfully
+//	    schema:
+//	      "$ref": "#/definitions/AuthResponse"
 //	  400:
 //	    description: Failed to parse or request validation failed
 //	    schema:
@@ -280,6 +262,27 @@ func (api *authenticationAPI) ChangePassword(c *gin.Context) {
 		c.Error(apierror.Unauthorized())
 		return
 	}
+
+	// The change invalidated all tokens, including the one of the caller.
+	jwtToken, err := api.jwtAuthenticator.CreateToken(req.Username)
+	if err != nil {
+		c.Error(apierror.Unauthorized())
+		return
+	}
+
+	writeTokenWithCookie(c, jwtToken)
+}
+
+func writeTokenWithCookie(c *gin.Context, jwtToken auth.JWT) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     auth.JWTCookieName,
+		Value:    jwtToken.Token,
+		Expires:  jwtToken.ExpirationTime,
+		HttpOnly: true,
+		Secure:   false,
+		Path:     "/",
+	})
+	utils.WriteAsJSON(contract.NewAuthResponse(jwtToken), c.Writer)
 }
 
 func toAuthRequest(req *http.Request) (contract.AuthRequest, error) {

@@ -18,6 +18,8 @@
 package auth
 
 import (
+	"errors"
+
 	"github.com/mysteriumnetwork/node/config"
 	"github.com/rs/zerolog/log"
 )
@@ -56,4 +58,13 @@ func (a *Authenticator) ChangePassword(username, oldPassword, newPassword string
 	}
 	log.Info().Msgf("%q user password changed successfully", username)
 	return nil
+}
+
+// PasswordHash returns the hash of the current password. It is empty until the password is set for the first time.
+func (a *Authenticator) PasswordHash() (string, error) {
+	hash, err := a.manager.getPassword()
+	if errors.Is(err, passwordNotFound) {
+		return "", nil
+	}
+	return hash, err
 }

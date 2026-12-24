@@ -18,15 +18,22 @@
 package auth
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/pkg/errors"
 )
 
+type passwordHashProvider interface {
+	PasswordHash() (string, error)
+}
+
 // JWTAuthenticator contains JWT handling methods
 type JWTAuthenticator struct {
 	encryptionKey []byte
+	passwords     passwordHashProvider
 }
 
 // JWT contains token details
@@ -46,15 +53,14 @@ type jwtClaims struct {
 	jwt.RegisteredClaims
 }
 
-const expiresIn = 48 * time.Hour
+const expiresIn = time.Hour
 
 // NewJWTAuthenticator creates a new JWT authentication instance
-func NewJWTAuthenticator(encryptionKey JWTEncryptionKey) *JWTAuthenticator {
-	auth := &JWTAuthenticator{
-		encryptionKey,
+func NewJWTAuthenticator(encryptionKey JWTEncryptionKey, passwords passwordHashProvider) *JWTAuthenticator {
+	return &JWTAuthenticator{
+		encryptionKey: encryptionKey,
+		passwords:     passwords,
 	}
-
-	return auth
 }
 
 // CreateToken creates a new JWT token
@@ -67,8 +73,13 @@ func (jwtAuth *JWTAuthenticator) CreateToken(username string) (JWT, error) {
 		},
 	}
 
+	key, err := jwtAuth.signingKey()
+	if err != nil {
+		return JWT{}, err
+	}
+
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	tokenString, err := token.SignedString(jwtAuth.encryptionKey)
+	tokenString, err := token.SignedString(key)
 	if err != nil {
 		return JWT{}, err
 	}
@@ -80,8 +91,13 @@ func (jwtAuth *JWTAuthenticator) CreateToken(username string) (JWT, error) {
 func (jwtAuth *JWTAuthenticator) ValidateToken(token string) (bool, error) {
 	claims := &jwtClaims{}
 
+	key, err := jwtAuth.signingKey()
+	if err != nil {
+		return false, err
+	}
+
 	tkn, err := jwt.ParseWithClaims(token, claims, func(token *jwt.Token) (interface{}, error) {
-		return jwtAuth.encryptionKey, nil
+		return key, nil
 	})
 	if err != nil {
 		return false, err
@@ -92,6 +108,19 @@ func (jwtAuth *JWTAuthenticator) ValidateToken(token string) (bool, error) {
 	}
 
 	return true, nil
+}
+
+// signingKey depends on the current password, so changing the password invalidates all tokens issued before.
+func (jwtAuth *JWTAuthenticator) signingKey() ([]byte, error) {
+	passwordHash, err := jwtAuth.passwords.PasswordHash()
+	if err != nil {
+		return nil, errors.Wrap(err, "could not get password hash")
+	}
+
+	mac := hmac.New(sha256.New, jwtAuth.encryptionKey)
+	mac.Write([]byte(passwordHash))
+
+	return mac.Sum(nil), nil
 }
 
 func (jwtAuth *JWTAuthenticator) getExpirationTime() time.Time {

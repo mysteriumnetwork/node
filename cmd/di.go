@@ -991,7 +991,7 @@ func (di *Dependencies) bootstrapAuthenticator() error {
 		return err
 	}
 	di.Authenticator = auth.NewAuthenticator()
-	di.JWTAuthenticator = auth.NewJWTAuthenticator(key)
+	di.JWTAuthenticator = auth.NewJWTAuthenticator(key, di.Authenticator)
 
 	return nil
 }
