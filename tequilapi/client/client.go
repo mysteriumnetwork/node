@@ -102,6 +102,17 @@ func (client *Client) AuthChangePassword(request contract.ChangePasswordRequest)
 	}
 	defer response.Body.Close()
 
+	var res contract.AuthResponse
+	err = parseResponseJSON(response, &res)
+	if errors.Is(err, io.EOF) {
+		// Older nodes return no token and keep the current one valid.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	client.http.SetToken(res.Token)
 	return nil
 }
 

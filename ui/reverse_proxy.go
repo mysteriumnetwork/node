@@ -28,6 +28,7 @@ import (
 	"github.com/mysteriumnetwork/node/tequilapi/tequil"
 
 	"github.com/gin-gonic/gin"
+	"github.com/rs/zerolog/log"
 
 	"github.com/mysteriumnetwork/node/core/auth"
 )
@@ -92,6 +93,8 @@ func ReverseTequilapiProxy(tequilapiAddress string, tequilapiPort int, authentic
 				c.AbortWithStatus(http.StatusUnauthorized)
 				return
 			}
+
+			renewSession(c, authenticator, authToken)
 		}
 
 		defer func() {
@@ -106,5 +109,22 @@ func ReverseTequilapiProxy(tequilapiAddress string, tequilapiPort int, authentic
 		}()
 
 		proxy.ServeHTTP(c.Writer, c.Request)
+	}
+}
+
+// renewSession keeps a browser logged in while it is in use. Clients which send the token in a header renew it themselves.
+func renewSession(c *gin.Context, authenticator jwtAuthenticator, token string) {
+	// Logout and password change set the cookie on their own.
+	if c.GetHeader("Authorization") != "" || strings.HasPrefix(c.Request.URL.Path, tequil.TequilapiURLPrefix+"/auth/") {
+		return
+	}
+
+	renewed, err := authenticator.RenewToken(token)
+	if err != nil {
+		log.Warn().Err(err).Msg("Failed to renew the login session")
+		return
+	}
+	if renewed != nil {
+		http.SetCookie(c.Writer, renewed.Cookie())
 	}
 }

@@ -206,7 +206,7 @@
     },
     "/auth/password": {
       "put": {
-        "description": "Changes user password",
+        "description": "Changes user password, invalidates all auth tokens and sets cookie with a new one",
         "tags": [
           "Authentication"
         ],
@@ -223,7 +223,10 @@
         ],
         "responses": {
           "200": {
-            "description": "Password changed successfully"
+            "description": "Password changed successfully",
+            "schema": {
+              "$ref": "#/definitions/AuthResponse"
+            }
           },
           "400": {
             "description": "Failed to parse or request validation failed",

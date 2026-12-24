@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mysteriumnetwork/node/core/auth"
 	"github.com/mysteriumnetwork/node/ui/versionmanager"
 
 	"github.com/mysteriumnetwork/node/requests"
@@ -35,6 +36,10 @@ type jwtAuth struct {
 
 func (j *jwtAuth) ValidateToken(token string) (bool, error) {
 	return false, nil
+}
+
+func (j *jwtAuth) RenewToken(token string) (*auth.JWT, error) {
+	return nil, nil
 }
 
 func Test_Server_ServesHTML(t *testing.T) {
