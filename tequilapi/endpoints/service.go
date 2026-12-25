@@ -213,6 +213,10 @@ func (se *ServiceEndpoint) ServiceStart(c *gin.Context) {
 	}
 
 	instance := se.serviceManager.Service(id)
+	if instance == nil {
+		c.Error(apierror.Internal("Service exited during startup", contract.ErrCodeServiceStart))
+		return
+	}
 
 	c.Status(http.StatusCreated)
 	statusResponse, err := se.toServiceInfoResponse(id, instance)
