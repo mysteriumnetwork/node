@@ -175,7 +175,6 @@ func (c *cliApp) Run(ctx *cli.Context) (err error) {
 	}
 
 	c.completer = newAutocompleter(c.tequilapi, c.fetchedProposals)
-	c.fetchedProposals = c.fetchProposals()
 
 	if ctx.Args().Len() > 0 {
 		return c.handleActions(ctx.Args().Slice())
