@@ -128,13 +128,6 @@ func (sc *serviceCommand) Run(ctx *cli.Context, cp *control.ControlPlane) (err e
 		serviceTypes = strings.Split(activeServices, ",")
 	}
 
-	sc.tryRememberTOS(ctx, sc.errorChannel)
-	providerID := sc.unlockIdentity(
-		ctx.String(config.FlagIdentity.Name),
-		ctx.String(config.FlagIdentityPassphrase.Name),
-	)
-	log.Info().Msgf("Unlocked identity: %v", providerID)
-
 	if config.Current.GetString(config.FlagNodeVersion.Name) == "" {
 
 		// on first version update: enable dvpn service if wireguard service is enabled
@@ -152,39 +145,49 @@ func (sc *serviceCommand) Run(ctx *cli.Context, cp *control.ControlPlane) (err e
 		serviceTypes = append(serviceTypes, "monitoring")
 	}
 
-	if err := sc.startConfiguredServices(config.Current, providerID, serviceTypes); err != nil {
+	requests, err := startRequests(serviceTypes)
+	if err != nil {
 		return err
 	}
+	// Saved before anything that waits, as the API already accepts requests that change the selection.
+	saveServiceSelection(config.Current, serviceTypes)
+
+	sc.tryRememberTOS(ctx, sc.errorChannel)
+	providerID := sc.unlockIdentity(
+		ctx.String(config.FlagIdentity.Name),
+		ctx.String(config.FlagIdentityPassphrase.Name),
+	)
+	log.Info().Msgf("Unlocked identity: %v", providerID)
+
+	sc.startConfiguredServices(providerID, requests)
 	if err := cp.Start(providerID); err != nil {
 		return err
 	}
 	return <-sc.errorChannel
 }
 
-func (sc *serviceCommand) startConfiguredServices(cfg *config.Config, providerID string, serviceTypes []string) error {
+// startRequests fails when one of the services is unknown.
+func startRequests(serviceTypes []string) ([]contract.ServiceStartRequest, error) {
 	requests := make([]contract.ServiceStartRequest, 0, len(serviceTypes))
 	for _, serviceType := range serviceTypes {
 		serviceOpts, err := services.GetStartOptions(serviceType)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		startRequest := contract.ServiceStartRequest{
-			ProviderID:     providerID,
+		requests = append(requests, contract.ServiceStartRequest{
 			Type:           serviceType,
 			AccessPolicies: &contract.ServiceAccessPolicies{IDs: serviceOpts.AccessPolicyList},
 			Options:        serviceOpts,
-		}
-
-		requests = append(requests, startRequest)
+		})
 	}
+	return requests, nil
+}
 
-	// Save the selection once, after validating the options and before any service can exit.
-	saveServiceSelection(cfg, serviceTypes)
+func (sc *serviceCommand) startConfiguredServices(providerID string, requests []contract.ServiceStartRequest) {
 	for _, request := range requests {
+		request.ProviderID = providerID
 		go sc.runService(request)
 	}
-
-	return nil
 }
 
 func saveServiceSelection(cfg *config.Config, serviceTypes []string) {

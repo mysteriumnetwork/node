@@ -22,17 +22,24 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/mysteriumnetwork/go-rest/apierror"
+	"github.com/mysteriumnetwork/node/config"
 	"github.com/mysteriumnetwork/node/core/service"
 	"github.com/mysteriumnetwork/node/core/service/servicestate"
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/market"
 	"github.com/mysteriumnetwork/node/services"
+	"github.com/mysteriumnetwork/node/tequilapi/client"
+	"github.com/mysteriumnetwork/node/tequilapi/contract"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -309,6 +316,96 @@ func Test_ServiceStart_ExitedDuringStartup(t *testing.T) {
 	g.ServeHTTP(resp, req)
 	assert.Equal(t, http.StatusInternalServerError, resp.Code)
 	assert.Contains(t, resp.Body.String(), "Service exited during startup")
+	assert.Contains(t, resp.Body.String(), contract.ErrCodeServiceStart)
+}
+
+// poolServiceManager uses the service type as the instance ID.
+type poolServiceManager struct {
+	mockServiceManager
+	running []string
+	stopErr error
+}
+
+func (m *poolServiceManager) Start(_ identity.Identity, serviceType string, _ []string, _ service.Options) (service.ID, error) {
+	m.running = append(m.running, serviceType)
+	return service.ID(serviceType), nil
+}
+
+func (m *poolServiceManager) Stop(id service.ID) error {
+	if id == "monitoring" {
+		return errors.New("monitoring keeps running")
+	}
+	m.running = slices.DeleteFunc(m.running, func(name string) bool { return name == string(id) })
+	return m.stopErr
+}
+
+func (m *poolServiceManager) Service(id service.ID) *service.Instance {
+	for _, instance := range m.List(false) {
+		if instance.Type == string(id) {
+			return instance
+		}
+	}
+	return nil
+}
+
+func (m *poolServiceManager) List(bool) (list []*service.Instance) {
+	for _, name := range m.running {
+		instance := service.NewInstance(mockProviderID, name, mockServiceOptions, mockProposal, servicestate.Running, nil, nil, nil)
+		instance.ID = service.ID(name)
+		list = append(list, instance)
+	}
+	return list
+}
+
+func Test_ServiceSelection_KeepsServicesThatAreNotRunning(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	assert.NoError(t, os.WriteFile(path, []byte(`active-services = "scraping,data_transfer,dvpn,monitoring"`), 0600))
+	previous := config.Current
+	defer func() { config.Current = previous }()
+	config.Current = config.NewConfig()
+	assert.NoError(t, config.Current.LoadUserConfig(path))
+	// The command line has a list of its own, which must not be saved.
+	config.Current.SetCLI(config.FlagActiveServices.Name, "openvpn")
+
+	g := summonTestGin()
+	server := httptest.NewServer(g)
+	defer server.Close()
+	addr := server.Listener.Addr().(*net.TCPAddr)
+	// Scraping is still starting and data_transfer has failed.
+	manager := &poolServiceManager{running: []string{"dvpn", "monitoring"}}
+	assert.NoError(t, AddRoutesForConfig(g))
+	repository := &mockProposalRepository{priceToAdd: market.Price{PricePerHour: big.NewInt(1), PricePerGiB: big.NewInt(1)}}
+	assert.NoError(t, AddRoutesForService(manager, services.JSONParsersByType, repository, client.NewClient(addr.IP.String(), addr.Port))(g))
+
+	request := func(method, path, body string) int {
+		resp := httptest.NewRecorder()
+		g.ServeHTTP(resp, httptest.NewRequest(method, path, strings.NewReader(body)))
+		return resp.Code
+	}
+	saved := func() string {
+		cfg := config.NewConfig()
+		assert.NoError(t, cfg.LoadUserConfig(path))
+		return cfg.GetString(config.FlagActiveServices.Name)
+	}
+
+	assert.Equal(t, http.StatusAccepted, request(http.MethodDelete, "/services/dvpn", ""))
+	assert.Equal(t, "scraping,data_transfer,monitoring", saved())
+	assert.Equal(t, http.StatusInternalServerError, request(http.MethodDelete, "/services/monitoring", ""))
+	assert.Equal(t, "scraping,data_transfer,monitoring", saved())
+
+	assert.Equal(t, http.StatusCreated, request(http.MethodPost, "/services", `{"provider_id":"node1","type":"wireguard"}`))
+	assert.Equal(t, "scraping,data_transfer,monitoring,wireguard", saved())
+
+	manager.stopErr = errors.New("cannot close a channel")
+	assert.Equal(t, http.StatusInternalServerError, request(http.MethodDelete, "/services/wireguard", ""))
+	assert.Equal(t, "scraping,data_transfer,monitoring", saved())
+
+	manager.stopErr = nil
+	assert.Equal(t, http.StatusCreated, request(http.MethodPost, "/services", `{"provider_id":"node1","type":"scraping"}`))
+	assert.Equal(t, "data_transfer,monitoring,scraping", saved())
+	assert.Equal(t, http.StatusAccepted, request(http.MethodDelete, "/services/scraping", ""))
+	assert.Equal(t, "data_transfer,monitoring", saved())
+	assert.Equal(t, []string{"monitoring"}, manager.running)
 }
 
 func Test_ServiceStart_InvalidType(t *testing.T) {

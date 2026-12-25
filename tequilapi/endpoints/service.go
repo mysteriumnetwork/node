@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -226,7 +227,7 @@ func (se *ServiceEndpoint) ServiceStart(c *gin.Context) {
 	}
 
 	if ignoreUserConfig, _ := strconv.ParseBool(c.Query("ignore_user_config")); !ignoreUserConfig {
-		se.updateActiveServicesInUserConfig()
+		se.saveServiceSelection(sr.Type, true)
 	}
 
 	utils.WriteAsJSON(statusResponse, c.Writer)
@@ -257,7 +258,12 @@ func (se *ServiceEndpoint) ServiceStop(c *gin.Context) {
 		return
 	}
 
-	if err := se.serviceManager.Stop(id); err != nil {
+	err := se.serviceManager.Stop(id)
+	// Also when it failed: the service may have left the pool, and one that still runs stays selected.
+	if ignoreUserConfig, _ := strconv.ParseBool(c.Query("ignore_user_config")); !ignoreUserConfig {
+		se.saveServiceSelection(instance.Type, false)
+	}
+	if err != nil {
 		c.Error(apierror.Internal("Cannot stop service: "+err.Error(), contract.ErrCodeServiceStop))
 		return
 	}
@@ -273,30 +279,35 @@ func (se *ServiceEndpoint) ServiceStop(c *gin.Context) {
 		}
 	}
 
-	if ignoreUserConfig, _ := strconv.ParseBool(c.Query("ignore_user_config")); !ignoreUserConfig {
-		se.updateActiveServicesInUserConfig()
-	}
-
 	c.Status(http.StatusAccepted)
 }
 
-func (se *ServiceEndpoint) updateActiveServicesInUserConfig() {
-	// restrict concurrent update of ActiveServices property, so that statuses of all services are written the last
+// saveServiceSelection adds one service to the saved selection or removes it. The others stay selected
+// although they may not be running: a service can still be starting, or it can have failed.
+func (se *ServiceEndpoint) saveServiceSelection(serviceType string, selected bool) {
+	// One change at a time, so that none is lost.
 	se.activeServicesMu.Lock()
 	defer se.activeServicesMu.Unlock()
 
-	runningInstances := se.serviceManager.List(false)
-	activeServices := make([]string, 0)
+	saved, _ := config.Current.GetUserConfig()[config.FlagActiveServices.Name].(string)
+	types := slices.DeleteFunc(strings.Split(saved, ","), func(name string) bool { return name == serviceType })
+	if selected {
+		types = append(types, serviceType)
+	}
+	for _, instance := range se.serviceManager.List(false) {
+		types = append(types, instance.Type)
+	}
 
-	for _, service := range runningInstances {
-		if service.Type != "quic_scraping" {
-			activeServices = append(activeServices, service.Type)
+	activeServices := make([]string, 0, len(types))
+	for _, name := range types {
+		// Scraping starts its QUIC companion automatically.
+		if name != "" && name != "quic_scraping" && !slices.Contains(activeServices, name) {
+			activeServices = append(activeServices, name)
 		}
 	}
-	config := map[string]interface{}{
+	se.tequilaApiClient.SetConfig(map[string]interface{}{
 		config.FlagActiveServices.Name: strings.Join(activeServices, ","),
-	}
-	se.tequilaApiClient.SetConfig(config)
+	})
 }
 
 func (se *ServiceEndpoint) isAlreadyRunning(sr contract.ServiceStartRequest) bool {
