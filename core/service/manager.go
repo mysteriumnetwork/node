@@ -209,9 +209,10 @@ func (manager *Manager) Start(providerID identity.Identity, serviceType string, 
 
 	manager.servicePool.Add(instance)
 
-	go func() {
-		instance.setState(servicestate.Running)
+	// Set before returning, so that a stop right after the start does not miss this service.
+	instance.setState(servicestate.Running)
 
+	go func() {
 		serveErr := service.Serve(instance)
 		if serveErr != nil {
 			log.Error().Err(serveErr).Msg("Service serve failed")

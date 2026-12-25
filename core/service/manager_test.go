@@ -111,6 +111,37 @@ func TestManager_StopReturnsErrorIfServiceAlreadyRemoved(t *testing.T) {
 	assert.Equal(t, ErrNoSuchInstance, manager.Stop("id"))
 }
 
+func TestManager_StartReturnsRunningService(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		registry := NewRegistry()
+		mockCopy := *serviceMock
+		mockCopy.mockProcess = make(chan struct{})
+		registry.Register(serviceType, func(options Options) (Service, error) {
+			return &mockCopy, nil
+		})
+
+		discovery := mockDiscovery{}
+		manager := NewManager(
+			registry,
+			MockDiscoveryFactoryFunc(&discovery),
+			mocks.NewEventBus(),
+			mockPolicyOracle,
+			mockPolicyProvider,
+			&mockP2PListener{}, nil, nil,
+			mockLocationResolver{},
+		)
+		id, err := manager.Start(identity.FromAddress(proposalMock.ProviderID), serviceType, nil, struct{}{})
+		assert.NoError(t, err)
+
+		instance := manager.Service(id)
+		assert.Equal(t, servicestate.Running, instance.State())
+
+		assert.NoError(t, manager.Stop(id))
+		discovery.Wait()
+		assert.Equal(t, servicestate.NotRunning, instance.State())
+	}
+}
+
 func TestManager_StopSendsEvent_SucceedsAndPublishesEvent(t *testing.T) {
 	registry := NewRegistry()
 	mockCopy := *serviceMock
