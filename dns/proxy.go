@@ -54,9 +54,8 @@ func (p *Proxy) Run() (err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	p.links++
-
-	if p.links > 1 {
+	if p.links > 0 {
+		p.links++
 		// Allow only one instance of the proxy to be running.
 		return nil
 	}
@@ -70,7 +69,11 @@ func (p *Proxy) Run() (err error) {
 		}
 	}()
 
-	return <-dnsProxyCh
+	if err := <-dnsProxyCh; err != nil {
+		return err
+	}
+	p.links = 1
+	return nil
 }
 
 // Stop shutdowns DNS proxy server.
@@ -78,6 +81,9 @@ func (p *Proxy) Stop() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if p.links == 0 {
+		return errors.New("DNS proxy is not running")
+	}
 	p.links--
 
 	if p.links > 0 {

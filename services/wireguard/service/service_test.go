@@ -102,6 +102,14 @@ func Test_Manager_Stop_AfterServeFailed(t *testing.T) {
 	assert.NoError(t, dnsProxy.Stop())
 }
 
+func Test_Manager_Stop_AfterDNSFailure(t *testing.T) {
+	manager := newManagerStub(pubIP, outIP, country)
+	manager.dnsProxy = dns.NewProxy("127.0.0.1", 65536, nil)
+	require.Error(t, manager.Serve(&service.Instance{}))
+	require.False(t, manager.dnsProxyUsed)
+	require.NoError(t, manager.Stop())
+}
+
 func Test_Manager_Stop_BeforeServe(t *testing.T) {
 	manager := newManagerStub(pubIP, outIP, country)
 	require.NoError(t, manager.Stop())
@@ -119,55 +127,56 @@ func Test_Manager_Stop_BeforeServe(t *testing.T) {
 	assert.Error(t, manager.dnsProxy.Stop())
 }
 
-func Test_Manager_Stop_Datarace(t *testing.T) {
-	manager := newManagerStub(pubIP, outIP, country)
+func Test_Manager_StopDuringSessionSetup(t *testing.T) {
+	manager, endpoint, conn, config := sessionFixture(t)
+	manager.connEndpointFactory = func() (wg.ConnectionEndpoint, error) {
+		// Stop after setup began but before the session has a cleanup callback.
+		require.NoError(t, manager.Stop())
+		return endpoint, nil
+	}
+	params, err := manager.ProvideConfig("session", config, conn)
+	require.ErrorContains(t, err, "stopped during session setup")
+	assert.Nil(t, params)
+	assert.Equal(t, 1, endpoint.stops)
+	assert.Empty(t, manager.sessionCleanup)
+}
 
-	service := service.NewInstance(
-		identity.FromAddress("0x1"),
-		"",
-		nil,
-		market.ServiceProposal{},
-		servicestate.Running,
-		nil,
-		localcopy.NewRepository(),
-		nil,
-	)
-	manager.sessionCleanup = make(map[string]func())
+func Test_Manager_StopEndsActiveSession(t *testing.T) {
+	manager, endpoint, conn, config := sessionFixture(t)
+	params, err := manager.ProvideConfig("session", config, conn)
+	require.NoError(t, err)
 
-	destroyClosure := func(sessionID string) func() {
-		return func() {
-			manager.sessionCleanupMu.Lock()
-			defer manager.sessionCleanupMu.Unlock()
+	require.NoError(t, manager.Stop())
+	require.Equal(t, 1, endpoint.stops)
+	params.SessionDestroyCallback()
+	assert.Equal(t, 1, endpoint.stops)
+}
 
-			_, ok := manager.sessionCleanup[sessionID]
-			if !ok {
-				return
-			}
-			delete(manager.sessionCleanup, sessionID)
-		}
+func Test_Manager_ProvideConfigAfterStop(t *testing.T) {
+	manager, _, conn, config := sessionFixture(t)
+	require.NoError(t, manager.Stop())
+	manager.connEndpointFactory = func() (wg.ConnectionEndpoint, error) {
+		t.Fatal("stopped service tried to create a connection")
+		return nil, nil
 	}
 
+	params, err := manager.ProvideConfig("session", config, conn)
+	require.ErrorContains(t, err, "service is not running")
+	assert.Nil(t, params)
+}
+
+func Test_Manager_Stop_Datarace(t *testing.T) {
+	manager, endpoint, conn, config := sessionFixture(t)
+	params, err := manager.ProvideConfig("session", config, conn)
+	require.NoError(t, err)
+
 	var wg sync.WaitGroup
-
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		err := manager.Serve(service)
-		assert.NoError(t, err)
-	}()
-
-	// normally the ProvideConfig() sets a callback, but in unit test we have to do it ourselves
-	manager.sessionCleanupMu.Lock()
-	manager.sessionCleanup["1"] = destroyClosure("1")
-	manager.sessionCleanupMu.Unlock()
-
-	waitABit()
-	go func() {
-		defer wg.Done()
-		err := manager.Stop()
-		assert.NoError(t, err)
-	}()
+	wg.Go(params.SessionDestroyCallback)
+	require.NoError(t, manager.Stop())
 	wg.Wait()
+	require.NoError(t, manager.Stop())
+	assert.Equal(t, 1, endpoint.stops)
+	assert.Empty(t, manager.sessionCleanup)
 }
 
 func Test_Manager_ProviderConfig_FailsWhenSessionConfigIsInvalid(t *testing.T) {
@@ -191,27 +200,11 @@ func Test_Manager_ProvideConfig_KeepsReverseConnectedSessionsAlive(t *testing.T)
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			endpoint := &recordingConnectionEndpoint{}
-			manager := newManagerStub(pubIP, outIP, country)
-			manager.connEndpointFactory = func() (wg.ConnectionEndpoint, error) { return endpoint, nil }
-			manager.resourcesAllocator = resources.NewAllocator(nil, GetOptions().Subnet)
-			manager.eventBus = eventbus.New()
-			manager.sessionCleanup = map[string]func(){}
-			manager.serviceInstance = service.NewInstance(identity.FromAddress("0x1"), "", nil, market.ServiceProposal{}, servicestate.Running, nil, localcopy.NewRepository(), nil)
-
-			conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
-			require.NoError(t, err)
+			manager, endpoint, conn, sessionConfig := sessionFixture(t)
 			var remoteConn p2p.ServiceConn = conn
 			if tt.reverse {
 				remoteConn = reverseConnectedConn{conn}
 			}
-
-			privateKey, err := key.GeneratePrivateKey()
-			require.NoError(t, err)
-			publicKey, err := key.PrivateKeyToPublicKey(privateKey)
-			require.NoError(t, err)
-			sessionConfig, err := json.Marshal(wg.ConsumerConfig{PublicKey: publicKey})
-			require.NoError(t, err)
 
 			params, err := manager.ProvideConfig("session", sessionConfig, remoteConn)
 			require.NoError(t, err)
@@ -226,6 +219,28 @@ func Test_Manager_ProvideConfig_KeepsReverseConnectedSessionsAlive(t *testing.T)
 	}
 }
 
+func sessionFixture(t *testing.T) (*Manager, *recordingConnectionEndpoint, *net.UDPConn, json.RawMessage) {
+	t.Helper()
+	endpoint := &recordingConnectionEndpoint{}
+	manager := newManagerStub(pubIP, outIP, country)
+	manager.connEndpointFactory = func() (wg.ConnectionEndpoint, error) { return endpoint, nil }
+	manager.resourcesAllocator = resources.NewAllocator(nil, GetOptions().Subnet)
+	manager.eventBus = eventbus.New()
+	manager.sessionCleanup = map[string]func(){}
+	manager.serviceInstance = service.NewInstance(identity.FromAddress("0x1"), "", nil, market.ServiceProposal{}, servicestate.Running, nil, localcopy.NewRepository(), nil)
+
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	require.NoError(t, err)
+	privateKey, err := key.GeneratePrivateKey()
+	require.NoError(t, err)
+	publicKey, err := key.PrivateKeyToPublicKey(privateKey)
+	require.NoError(t, err)
+	sessionConfig, err := json.Marshal(wg.ConsumerConfig{PublicKey: publicKey})
+	require.NoError(t, err)
+
+	return manager, endpoint, conn, sessionConfig
+}
+
 type reverseConnectedConn struct {
 	*net.UDPConn
 }
@@ -235,6 +250,12 @@ func (reverseConnectedConn) ReverseConnected() bool { return true }
 type recordingConnectionEndpoint struct {
 	mockConnectionEndpoint
 	providerConfig wgcfg.DeviceConfig
+	stops          int
+}
+
+func (e *recordingConnectionEndpoint) Stop() error {
+	e.stops++
+	return nil
 }
 
 func (e *recordingConnectionEndpoint) StartProviderMode(_ string, config wgcfg.DeviceConfig) error {
