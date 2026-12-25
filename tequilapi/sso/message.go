@@ -26,6 +26,7 @@ type MystnodesMessage struct {
 	CodeChallenge string `json:"codeChallenge"`
 	Identity      string `json:"identity"`
 	RedirectURL   string `json:"redirectUrl"` // http://guillem.nodeUI
+	NodeVersion   string `json:"nodeVersion"`
 }
 
 // JSON convenience receiver to convert MystnodesMessage struct to []byte

@@ -24,11 +24,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 
 	"github.com/mysteriumnetwork/node/config"
 	"github.com/mysteriumnetwork/node/eventbus"
 	"github.com/mysteriumnetwork/node/identity"
+	"github.com/mysteriumnetwork/node/metadata"
 	"github.com/mysteriumnetwork/node/requests"
 	"github.com/mysteriumnetwork/node/tequilapi/contract"
 	"github.com/mysteriumnetwork/node/tequilapi/pkce"
@@ -62,6 +64,7 @@ type Mystnodes struct {
 	lastUnlockedIdentity      identity.Identity
 	client                    httpClient
 	lastCodeVerifierBase64url string
+	lastLinkIdentity          identity.Identity
 	lock                      sync.Mutex
 }
 
@@ -90,13 +93,14 @@ func (m *Mystnodes) onIdentityUnlocked(ev identity.AppEventIdentityUnlock) {
 func (m *Mystnodes) message(info pkce.Info, redirectURL string) MystnodesMessage {
 	return MystnodesMessage{
 		CodeChallenge: info.CodeChallenge,
-		Identity:      m.lastUnlockedIdentity.Address,
+		Identity:      m.lastLinkIdentity.Address,
 		RedirectURL:   redirectURL,
+		NodeVersion:   metadata.VersionAsString(),
 	}
 }
 
 func (m *Mystnodes) sign(msg []byte) (identity.Signature, error) {
-	return m.signer(m.lastUnlockedIdentity).Sign(msg)
+	return m.signer(m.lastLinkIdentity).Sign(msg)
 }
 
 // SSOLink build SSO link to begin authentication via mystnodes.com
@@ -125,6 +129,7 @@ func (m *Mystnodes) SSOLink(redirectURL *url.URL) (*url.URL, error) {
 	}
 
 	m.lastCodeVerifierBase64url = info.Base64URLCodeVerifier()
+	m.lastLinkIdentity = m.lastUnlockedIdentity
 	messageJson, err := m.message(info, fmt.Sprint(redirectURL)).JSON()
 	if err != nil {
 		return &url.URL{}, err
@@ -149,6 +154,7 @@ func (m *Mystnodes) consumeCodeVerifier() {
 
 // VerifyInfo information gathered during grant verification
 type VerifyInfo struct {
+	Identity                      string `json:"identity"`
 	APIkey                        string `json:"apiKey"`
 	WalletAddress                 string `json:"walletAddress"`
 	IsEligibleForFreeRegistration bool   `json:"isEligibleForFreeRegistration"`
@@ -176,16 +182,15 @@ func (m *Mystnodes) VerifyAuthorizationGrant(authorizationGrantToken string, opt
 		return VerifyInfo{}, ErrAuthorizationGrantTokenMissing
 	}
 
-	req, err := requests.NewPostRequest(config.GetString(config.FlagMMNAPIAddress), "auth/sso-verify-grant", contract.MystnodesSSOGrantVerificationRequest{
+	req, err := requests.NewSignedPostRequest(config.GetString(config.FlagMMNAPIAddress), "auth/sso-verify-grant", contract.MystnodesSSOGrantVerificationRequest{
 		AuthorizationGrant:    authorizationGrantToken,
 		CodeVerifierBase64url: m.lastCodeVerifierBase64url,
-	})
-
-	req.Header.Add("mmn-skip-node-claim-check", fmt.Sprint(opts.SkipNodeClaimCheck))
-
+	}, m.signer(m.lastLinkIdentity))
 	if err != nil {
 		return VerifyInfo{}, err
 	}
+
+	req.Header.Add("mmn-skip-node-claim-check", fmt.Sprint(opts.SkipNodeClaimCheck))
 
 	res, err := m.client.Do(req)
 	if err != nil {
@@ -207,6 +212,12 @@ func (m *Mystnodes) VerifyAuthorizationGrant(authorizationGrantToken string, opt
 	err = json.Unmarshal(bytes, &vi)
 	if err != nil {
 		return VerifyInfo{}, err
+	}
+
+	// only onboarding may omit the identity
+	isIdentityOptional := opts.SkipNodeClaimCheck && len(vi.Identity) == 0
+	if !isIdentityOptional && !strings.EqualFold(vi.Identity, m.lastLinkIdentity.Address) {
+		return VerifyInfo{}, errors.Wrap(ErrMystnodesAuthorizationFail, "unexpected identity")
 	}
 
 	return vi, nil
