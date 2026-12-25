@@ -94,7 +94,8 @@ type Manager struct {
 	eventBus        eventbus.EventBus
 	trafficFirewall firewall.IncomingTrafficFirewall
 
-	dnsProxy *dns.Proxy
+	dnsProxy     *dns.Proxy
+	dnsProxyUsed bool
 
 	connEndpointFactory func() (wg.ConnectionEndpoint, error)
 	shaperFactory       func() shaper.Shaper
@@ -264,7 +265,26 @@ func (m *Manager) startNewConnection(publicIP string, config wgcfg.DeviceConfig)
 // Serve starts service - does block
 func (m *Manager) Serve(instance *service.Instance) error {
 	log.Info().Msg("Wireguard: starting")
+	if err := m.start(instance); err != nil {
+		return err
+	}
+
+	log.Info().Msg("Wireguard: started")
+	<-m.done
+	return nil
+}
+
+func (m *Manager) start(instance *service.Instance) error {
 	m.startStopMu.Lock()
+	defer m.startStopMu.Unlock()
+
+	select {
+	case <-m.done:
+		// Stopped before it started.
+		return nil
+	default:
+	}
+
 	m.serviceInstance = instance
 
 	var err error
@@ -273,15 +293,14 @@ func (m *Manager) Serve(instance *service.Instance) error {
 		return errors.Wrap(err, "could not get outbound IP")
 	}
 
+	// The proxy counts Run and Stop calls, even when Run fails.
+	m.dnsProxyUsed = true
 	if err := m.dnsProxy.Run(); err != nil {
 		log.Error().Err(err).Msg("Provider DNS will not be available")
 
 		return err
 	}
 
-	m.startStopMu.Unlock()
-	log.Info().Msg("Wireguard: started")
-	<-m.done
 	return nil
 }
 
@@ -308,7 +327,7 @@ func (m *Manager) Stop() error {
 	cleanupWg.Wait()
 
 	// Stop DNS proxy.
-	if m.dnsProxy != nil {
+	if m.dnsProxyUsed {
 		if err := m.dnsProxy.Stop(); err != nil {
 			log.Error().Err(err).Msg("Failed to stop DNS server")
 		}

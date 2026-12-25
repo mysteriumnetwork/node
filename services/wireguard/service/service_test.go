@@ -19,6 +19,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"net"
 	"sync"
 	"testing"
@@ -74,6 +75,48 @@ func Test_Manager_Stop(t *testing.T) {
 	waitABit()
 	err := manager.Stop()
 	assert.NoError(t, err)
+}
+
+func Test_Manager_Stop_AfterServeFailed(t *testing.T) {
+	dnsHandler, err := dns.ResolveViaSystem()
+	require.NoError(t, err)
+	// The services share one DNS proxy, which another service is already using.
+	dnsProxy := dns.NewProxy("127.0.0.1", 0, dnsHandler)
+	require.NoError(t, dnsProxy.Run())
+
+	manager := newManagerStub(pubIP, outIP, country)
+	manager.dnsProxy = dnsProxy
+	manager.ipResolver = ip.NewResolverMockFailing(errors.New("no network"))
+	require.Error(t, manager.Serve(&service.Instance{}))
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- manager.Stop() }()
+	select {
+	case err := <-stopped:
+		assert.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop is blocked")
+	}
+
+	// Fails if the proxy was already shut down.
+	assert.NoError(t, dnsProxy.Stop())
+}
+
+func Test_Manager_Stop_BeforeServe(t *testing.T) {
+	manager := newManagerStub(pubIP, outIP, country)
+	require.NoError(t, manager.Stop())
+
+	served := make(chan error, 1)
+	go func() { served <- manager.Serve(&service.Instance{}) }()
+	select {
+	case err := <-served:
+		assert.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve is blocked")
+	}
+
+	// Fails if Serve left the proxy running.
+	assert.Error(t, manager.dnsProxy.Stop())
 }
 
 func Test_Manager_Stop_Datarace(t *testing.T) {
