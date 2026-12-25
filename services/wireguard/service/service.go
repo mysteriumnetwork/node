@@ -285,22 +285,20 @@ func (m *Manager) start(instance *service.Instance) error {
 	default:
 	}
 
-	m.serviceInstance = instance
-
 	var err error
 	m.outboundIP, err = m.ipResolver.GetOutboundIP()
 	if err != nil {
 		return errors.Wrap(err, "could not get outbound IP")
 	}
 
-	// The proxy counts Run and Stop calls, even when Run fails.
-	m.dnsProxyUsed = true
 	if err := m.dnsProxy.Run(); err != nil {
 		log.Error().Err(err).Msg("Provider DNS will not be available")
 
 		return err
 	}
 
+	m.dnsProxyUsed = true
+	m.serviceInstance = instance
 	return nil
 }
 

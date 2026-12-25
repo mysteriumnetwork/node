@@ -102,6 +102,14 @@ func Test_Manager_Stop_AfterServeFailed(t *testing.T) {
 	assert.NoError(t, dnsProxy.Stop())
 }
 
+func Test_Manager_Stop_AfterDNSFailure(t *testing.T) {
+	manager := newManagerStub(pubIP, outIP, country)
+	manager.dnsProxy = dns.NewProxy("127.0.0.1", 65536, nil)
+	require.Error(t, manager.Serve(&service.Instance{}))
+	require.False(t, manager.dnsProxyUsed)
+	require.NoError(t, manager.Stop())
+}
+
 func Test_Manager_Stop_BeforeServe(t *testing.T) {
 	manager := newManagerStub(pubIP, outIP, country)
 	require.NoError(t, manager.Stop())

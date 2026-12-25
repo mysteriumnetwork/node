@@ -163,7 +163,7 @@ func (m *Manager) Stop() error {
 		m.openvpnProcess.Stop()
 	}
 
-	if m.dnsProxy != nil {
+	if m.dnsOK {
 		if err := m.dnsProxy.Stop(); err != nil {
 			return fmt.Errorf("could not stop DNS proxy: %w", err)
 		}
