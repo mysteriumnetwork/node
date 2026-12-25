@@ -209,9 +209,10 @@ func (manager *Manager) Start(providerID identity.Identity, serviceType string, 
 
 	manager.servicePool.Add(instance)
 
-	go func() {
-		instance.setState(servicestate.Running)
+	// Set before returning, so that a stop right after the start does not miss this service.
+	instance.setState(servicestate.Running)
 
+	go func() {
 		serveErr := service.Serve(instance)
 		if serveErr != nil {
 			log.Error().Err(serveErr).Msg("Service serve failed")
@@ -283,7 +284,11 @@ func (manager *Manager) Kill() error {
 
 // Stop stops the service.
 func (manager *Manager) Stop(id ID) error {
-	if manager.servicePool.Instance(id).Type == monitoring.ServiceType {
+	instance := manager.servicePool.Instance(id)
+	if instance == nil {
+		return ErrNoSuchInstance
+	}
+	if instance.Type == monitoring.ServiceType {
 		return fmt.Errorf("%s service cannot be stopped", monitoring.ServiceType)
 	}
 	err := manager.servicePool.Stop(id)

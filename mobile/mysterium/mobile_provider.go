@@ -19,9 +19,11 @@ package mysterium
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/mysteriumnetwork/node/config"
+	"github.com/mysteriumnetwork/node/core/service"
 	"github.com/mysteriumnetwork/node/core/service/servicestate"
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/services"
@@ -54,6 +56,9 @@ func (mb *MobileNode) unlockIdentity(adr, passphrase string) string {
 
 // StartProvider starts all provider services (provider mode)
 func (mb *MobileNode) StartProvider() {
+	mb.providerMu.Lock()
+	defer mb.providerMu.Unlock()
+
 	providerID := mb.unlockIdentity(
 		config.FlagIdentity.Value,
 		config.FlagIdentityPassphrase.Value,
@@ -116,6 +121,9 @@ func (mb *MobileNode) StartProvider() {
 
 // StopProvider stops all provider services, started by StartProvider
 func (mb *MobileNode) StopProvider() {
+	mb.providerMu.Lock()
+	defer mb.providerMu.Unlock()
+
 	haveActive := false
 	for _, srv := range mb.servicesManager.List(true) {
 		if srv.State() == servicestate.Running {
@@ -138,7 +146,7 @@ func (mb *MobileNode) StopProvider() {
 
 			stoppedServices = append(stoppedServices, srv.Type)
 			err := mb.servicesManager.Stop(srv.ID)
-			if err != nil {
+			if err != nil && !errors.Is(err, service.ErrNoSuchInstance) {
 				log.Error().Err(err).Msg("servicesManager.Stop failed")
 				return
 			}
