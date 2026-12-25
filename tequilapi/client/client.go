@@ -588,8 +588,17 @@ func (client *Client) Service(id string) (service contract.ServiceInfoDTO, err e
 }
 
 // ServiceStart starts an instance of the service.
-func (client *Client) ServiceStart(request contract.ServiceStartRequest) (service contract.ServiceInfoDTO, err error) {
-	response, err := client.http.Post("services", request)
+func (client *Client) ServiceStart(request contract.ServiceStartRequest) (contract.ServiceInfoDTO, error) {
+	return client.serviceStart("services", request)
+}
+
+// ServiceRestore starts a configured service without persisting a partial list of running services.
+func (client *Client) ServiceRestore(request contract.ServiceStartRequest) (contract.ServiceInfoDTO, error) {
+	return client.serviceStart("services?ignore_user_config=true", request)
+}
+
+func (client *Client) serviceStart(path string, request contract.ServiceStartRequest) (service contract.ServiceInfoDTO, err error) {
+	response, err := client.http.Post(path, request)
 	if err != nil {
 		return service, err
 	}
