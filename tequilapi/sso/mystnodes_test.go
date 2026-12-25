@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/mysteriumnetwork/node/identity"
@@ -188,6 +189,39 @@ func TestMystnodesSSOGrantVerificationChecksIdentity(t *testing.T) {
 			assert.NoError(t, err)
 		})
 	}
+}
+
+func TestMystnodesSSOGrantVerificationClosesResponse(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusUnauthorized} {
+		body := &readCloser{Reader: strings.NewReader(`{"identity": "0x1"}`)}
+		sso := NewMystnodes(signerFactory, newHttpClientMock(&http.Response{StatusCode: status, Body: body}))
+		sso.lastUnlockedIdentity = identity.Identity{Address: "0x1"}
+		_, err := sso.SSOLink(&url.URL{})
+		assert.NoError(t, err)
+
+		_, err = sso.VerifyAuthorizationGrant("auth_grant", DefaultVerificationOptions)
+
+		assert.Equal(t, status != http.StatusOK, err != nil)
+		assert.True(t, body.Closed)
+	}
+}
+
+// This test needs the race detector.
+func TestMystnodesIdentityUnlockedWhileLinkIsCreated(t *testing.T) {
+	sso := NewMystnodes(signerFactory, newHttpClientMock(nil))
+	unlocked := identity.AppEventIdentityUnlock{ID: identity.Identity{Address: "0x1"}}
+	sso.onIdentityUnlocked(unlocked)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		sso.onIdentityUnlocked(unlocked)
+	}()
+	_, err := sso.SSOLink(&url.URL{})
+	wg.Wait()
+
+	assert.NoError(t, err)
 }
 
 type signerFunc func(message []byte) (identity.Signature, error)

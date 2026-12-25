@@ -87,6 +87,9 @@ func (m *Mystnodes) Subscribe(eventBus eventbus.EventBus) error {
 }
 
 func (m *Mystnodes) onIdentityUnlocked(ev identity.AppEventIdentityUnlock) {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+
 	m.lastUnlockedIdentity = ev.ID
 }
 
@@ -196,12 +199,12 @@ func (m *Mystnodes) VerifyAuthorizationGrant(authorizationGrantToken string, opt
 	if err != nil {
 		return VerifyInfo{}, err
 	}
+	defer res.Body.Close()
 
 	if res.StatusCode < 200 || res.StatusCode > 299 {
 		return VerifyInfo{}, errors.Wrap(ErrMystnodesAuthorizationFail, fmt.Sprintf("mystnodes SSO grant verification responded with %d", res.StatusCode))
 	}
 
-	defer res.Body.Close()
 	var vi VerifyInfo
 
 	bytes, err := io.ReadAll(res.Body)
