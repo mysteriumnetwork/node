@@ -36,6 +36,7 @@ import (
 	"github.com/mysteriumnetwork/node/core/node"
 	"github.com/mysteriumnetwork/node/metadata"
 	"github.com/mysteriumnetwork/node/services"
+	"github.com/mysteriumnetwork/node/services/quic"
 	"github.com/mysteriumnetwork/node/tequilapi/client"
 	"github.com/mysteriumnetwork/node/tequilapi/contract"
 	"github.com/mysteriumnetwork/terms/terms-go"
@@ -151,10 +152,17 @@ func (sc *serviceCommand) Run(ctx *cli.Context, cp *control.ControlPlane) (err e
 		serviceTypes = append(serviceTypes, "monitoring")
 	}
 
-	// save the version
-	config.Current.SetUser(config.FlagNodeVersion.Name, metadata.BuildNumber)
-	config.Current.SaveUserConfig()
+	if err := sc.startConfiguredServices(config.Current, providerID, serviceTypes); err != nil {
+		return err
+	}
+	if err := cp.Start(providerID); err != nil {
+		return err
+	}
+	return <-sc.errorChannel
+}
 
+func (sc *serviceCommand) startConfiguredServices(cfg *config.Config, providerID string, serviceTypes []string) error {
+	requests := make([]contract.ServiceStartRequest, 0, len(serviceTypes))
 	for _, serviceType := range serviceTypes {
 		serviceOpts, err := services.GetStartOptions(serviceType)
 		if err != nil {
@@ -167,13 +175,31 @@ func (sc *serviceCommand) Run(ctx *cli.Context, cp *control.ControlPlane) (err e
 			Options:        serviceOpts,
 		}
 
-		go sc.runService(startRequest)
+		requests = append(requests, startRequest)
 	}
 
-	if err := cp.Start(providerID); err != nil {
-		return err
+	// Save the selection once, after validating the options and before any service can exit.
+	saveServiceSelection(cfg, serviceTypes)
+	for _, request := range requests {
+		go sc.runService(request)
 	}
-	return <-sc.errorChannel
+
+	return nil
+}
+
+func saveServiceSelection(cfg *config.Config, serviceTypes []string) {
+	selected := make([]string, 0, len(serviceTypes))
+	for _, serviceType := range serviceTypes {
+		// Scraping starts its QUIC companion automatically.
+		if serviceType != quic.ServiceType && !slices.Contains(selected, serviceType) {
+			selected = append(selected, serviceType)
+		}
+	}
+	cfg.SetUser(config.FlagActiveServices.Name, strings.Join(selected, ","))
+	cfg.SetUser(config.FlagNodeVersion.Name, metadata.BuildNumber)
+	if err := cfg.SaveUserConfig(); err != nil {
+		log.Warn().Err(err).Msg("Failed to save service selection and node version")
+	}
 }
 
 func (sc *serviceCommand) unlockIdentity(id, passphrase string) string {
@@ -219,7 +245,7 @@ func (sc *serviceCommand) tryRememberTOS(ctx *cli.Context, errCh chan error) {
 }
 
 func (sc *serviceCommand) runService(request contract.ServiceStartRequest) {
-	_, err := sc.tequilapi.ServiceStart(request)
+	_, err := sc.tequilapi.ServiceRestore(request)
 	if err != nil {
 		sc.errorChannel <- errors.Wrapf(err, "failed to run service %s", request.Type)
 	}
