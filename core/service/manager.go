@@ -283,7 +283,11 @@ func (manager *Manager) Kill() error {
 
 // Stop stops the service.
 func (manager *Manager) Stop(id ID) error {
-	if manager.servicePool.Instance(id).Type == monitoring.ServiceType {
+	instance := manager.servicePool.Instance(id)
+	if instance == nil {
+		return ErrNoSuchInstance
+	}
+	if instance.Type == monitoring.ServiceType {
 		return fmt.Errorf("%s service cannot be stopped", monitoring.ServiceType)
 	}
 	err := manager.servicePool.Stop(id)

@@ -98,6 +98,19 @@ func TestManager_StartDoesNotCrashIfStoppedByUser(t *testing.T) {
 	assert.Len(t, manager.servicePool.List(), 0)
 }
 
+func TestManager_StopReturnsErrorIfServiceAlreadyRemoved(t *testing.T) {
+	manager := &Manager{servicePool: NewPool(mocks.NewEventBus())}
+	manager.servicePool.Add(&Instance{
+		ID:             "id",
+		Type:           serviceType,
+		service:        &mockService{},
+		eventPublisher: mocks.NewEventBus(),
+	})
+
+	assert.NoError(t, manager.Stop("id"))
+	assert.Equal(t, ErrNoSuchInstance, manager.Stop("id"))
+}
+
 func TestManager_StopSendsEvent_SucceedsAndPublishesEvent(t *testing.T) {
 	registry := NewRegistry()
 	mockCopy := *serviceMock

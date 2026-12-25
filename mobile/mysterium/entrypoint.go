@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mysteriumnetwork/node/cmd"
@@ -67,6 +68,7 @@ import (
 
 // MobileNode represents node object tuned for mobile device.
 type MobileNode struct {
+	providerMu                sync.Mutex
 	shutdown                  func() error
 	node                      *cmd.Node
 	stateKeeper               *state.Keeper
