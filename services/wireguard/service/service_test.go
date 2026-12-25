@@ -141,6 +141,30 @@ func Test_Manager_StopDuringSessionSetup(t *testing.T) {
 	assert.Empty(t, manager.sessionCleanup)
 }
 
+func Test_Manager_StopEndsActiveSession(t *testing.T) {
+	manager, endpoint, conn, config := sessionFixture(t)
+	params, err := manager.ProvideConfig("session", config, conn)
+	require.NoError(t, err)
+
+	require.NoError(t, manager.Stop())
+	require.Equal(t, 1, endpoint.stops)
+	params.SessionDestroyCallback()
+	assert.Equal(t, 1, endpoint.stops)
+}
+
+func Test_Manager_ProvideConfigAfterStop(t *testing.T) {
+	manager, _, conn, config := sessionFixture(t)
+	require.NoError(t, manager.Stop())
+	manager.connEndpointFactory = func() (wg.ConnectionEndpoint, error) {
+		t.Fatal("stopped service tried to create a connection")
+		return nil, nil
+	}
+
+	params, err := manager.ProvideConfig("session", config, conn)
+	require.ErrorContains(t, err, "service is not running")
+	assert.Nil(t, params)
+}
+
 func Test_Manager_Stop_Datarace(t *testing.T) {
 	manager, endpoint, conn, config := sessionFixture(t)
 	params, err := manager.ProvideConfig("session", config, conn)
