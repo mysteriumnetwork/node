@@ -34,7 +34,6 @@ import (
 	"github.com/mysteriumnetwork/node/core/service"
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/services"
-	tequilapi_client "github.com/mysteriumnetwork/node/tequilapi/client"
 	"github.com/mysteriumnetwork/node/tequilapi/contract"
 	"github.com/mysteriumnetwork/node/tequilapi/utils"
 )
@@ -44,7 +43,6 @@ type ServiceEndpoint struct {
 	serviceManager     ServiceManager
 	optionsParser      map[string]services.ServiceOptionsParser
 	proposalRepository proposalRepository
-	tequilaApiClient   *tequilapi_client.Client
 	activeServicesMu   sync.Mutex
 }
 
@@ -56,12 +54,11 @@ var (
 )
 
 // NewServiceEndpoint creates and returns service endpoint
-func NewServiceEndpoint(serviceManager ServiceManager, optionsParser map[string]services.ServiceOptionsParser, proposalRepository proposalRepository, tequilaApiClient *tequilapi_client.Client) *ServiceEndpoint {
+func NewServiceEndpoint(serviceManager ServiceManager, optionsParser map[string]services.ServiceOptionsParser, proposalRepository proposalRepository) *ServiceEndpoint {
 	return &ServiceEndpoint{
 		serviceManager:     serviceManager,
 		optionsParser:      optionsParser,
 		proposalRepository: proposalRepository,
-		tequilaApiClient:   tequilaApiClient,
 	}
 }
 
@@ -291,8 +288,9 @@ func (se *ServiceEndpoint) saveServiceSelection(instance *service.Instance, star
 	defer se.activeServicesMu.Unlock()
 
 	running := se.runningTypes()
+	saved, isSaved := config.Current.GetUserConfig()[config.FlagActiveServices.Name].(string)
 	switch {
-	case instance.Type == "quic_scraping":
+	case instance.Type == "quic_scraping" && (started || !isSaved):
 		return // Scraping starts its QUIC companion automatically.
 	case started && se.serviceManager.Service(instance.ID) == nil:
 		return // It has exited, or another request has stopped it.
@@ -303,22 +301,23 @@ func (se *ServiceEndpoint) saveServiceSelection(instance *service.Instance, star
 	// There is no saved list after a reset through the config API or in a node that was started without services.
 	// Then the running services are saved.
 	selected := running
-	if saved, ok := config.Current.GetUserConfig()[config.FlagActiveServices.Name].(string); ok {
+	if isSaved {
 		selected = services.SplitTypes(saved)
 		if slices.Contains(selected, instance.Type) == started {
 			return
 		}
 		// Unknown names are removed as well, as the node refuses to start with them.
 		selected = slices.DeleteFunc(selected, func(name string) bool {
-			return name == instance.Type || !services.IsTypeValid(name)
+			return name == instance.Type || !services.IsTypeValid(name) ||
+				// The Android provider also saves the QUIC companion, which has been stopped together with scraping.
+				!started && instance.Type == "scraping" && name == "quic_scraping"
 		})
 		if started {
 			selected = append(selected, instance.Type)
 		}
 	}
-	if err := se.tequilaApiClient.SetConfig(map[string]interface{}{
-		config.FlagActiveServices.Name: strings.Join(selected, ","),
-	}); err != nil {
+	config.Current.SetUser(config.FlagActiveServices.Name, strings.Join(selected, ","))
+	if err := config.Current.SaveUserConfig(); err != nil {
 		log.Warn().Err(err).Msg("Failed to save the service selection")
 	}
 }
@@ -348,9 +347,8 @@ func AddRoutesForService(
 	serviceManager ServiceManager,
 	optionsParser map[string]services.ServiceOptionsParser,
 	proposalRepository proposalRepository,
-	tequilaApiClient *tequilapi_client.Client,
 ) func(*gin.Engine) error {
-	serviceEndpoint := NewServiceEndpoint(serviceManager, optionsParser, proposalRepository, tequilaApiClient)
+	serviceEndpoint := NewServiceEndpoint(serviceManager, optionsParser, proposalRepository)
 
 	return func(e *gin.Engine) error {
 		g := e.Group("/services")
