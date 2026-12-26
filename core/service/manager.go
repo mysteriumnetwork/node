@@ -197,8 +197,6 @@ func (manager *Manager) Start(providerID identity.Identity, serviceType string, 
 		}
 	}
 
-	discovery.Start(providerID, instance.proposalWithCurrentLocation)
-
 	channelHandlers := func(ch p2p.Channel) {
 		chID := "channel:" + ch.ID()
 		log.Info().Msgf("tracking p2p.Channel: %q", chID)
@@ -216,12 +214,14 @@ func (manager *Manager) Start(providerID identity.Identity, serviceType string, 
 	}
 	stopP2PListener, err := manager.p2pListener.Listen(providerID, serviceType, channelHandlers)
 	if err != nil {
-		discovery.Stop()
 		if stopErr := service.Stop(); stopErr != nil {
 			log.Error().Err(stopErr).Msg("Service stop failed")
 		}
 		return id, fmt.Errorf("could not subscribe to p2p channels: %w", err)
 	}
+
+	// Announced only now, as an announcement that is still being sent could not be withdrawn after an error.
+	discovery.Start(providerID, instance.proposalWithCurrentLocation)
 
 	manager.servicePool.Add(instance)
 

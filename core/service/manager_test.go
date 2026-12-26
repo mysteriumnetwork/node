@@ -93,8 +93,7 @@ func TestManager_StartStopsPreparedServiceIfListenFails(t *testing.T) {
 	assert.ErrorIs(t, err, noBroker)
 	assert.Empty(t, manager.List(false))
 	assert.Equal(t, 1, service.stops)
-	assert.Equal(t, 1, discovery.starts)
-	assert.Equal(t, 1, discovery.stops)
+	assert.Zero(t, discovery.starts, "an announcement that is still being sent could not be withdrawn")
 }
 
 func TestManager_StartDoesNotCrashIfStoppedByUser(t *testing.T) {
@@ -235,11 +234,10 @@ func (s *preparedService) Stop() error             { s.stops++; return nil }
 
 type countingDiscovery struct {
 	mockDiscovery
-	starts, stops int
+	starts int
 }
 
 func (d *countingDiscovery) Start(identity.Identity, func() market.ServiceProposal) { d.starts++ }
-func (d *countingDiscovery) Stop()                                                  { d.stops++ }
 
 func preparedServiceManager(service Service, discovery Discovery, listener p2p.Listener) *Manager {
 	registry := NewRegistry()
