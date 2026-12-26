@@ -121,19 +121,7 @@ type serviceCommand struct {
 
 // Run runs a command
 func (sc *serviceCommand) Run(ctx *cli.Context, cp *control.ControlPlane) (err error) {
-	serviceTypes := make([]string, 0)
-
-	activeServices := config.Current.GetString(config.FlagActiveServices.Name)
-	if len(activeServices) != 0 {
-		serviceTypes = strings.Split(activeServices, ",")
-	}
-
-	sc.tryRememberTOS(ctx, sc.errorChannel)
-	providerID := sc.unlockIdentity(
-		ctx.String(config.FlagIdentity.Name),
-		ctx.String(config.FlagIdentityPassphrase.Name),
-	)
-	log.Info().Msgf("Unlocked identity: %v", providerID)
+	serviceTypes := services.SplitTypes(config.Current.GetString(config.FlagActiveServices.Name))
 
 	if config.Current.GetString(config.FlagNodeVersion.Name) == "" {
 
@@ -152,7 +140,22 @@ func (sc *serviceCommand) Run(ctx *cli.Context, cp *control.ControlPlane) (err e
 		serviceTypes = append(serviceTypes, "monitoring")
 	}
 
-	if err := sc.startConfiguredServices(config.Current, providerID, serviceTypes); err != nil {
+	for _, serviceType := range serviceTypes {
+		if !services.IsTypeValid(serviceType) {
+			return errors.Errorf("unknown service type: %q", serviceType)
+		}
+	}
+	// Saved before anything that waits, as the API already accepts requests that change the selection.
+	saveServiceSelection(config.Current, serviceTypes)
+
+	sc.tryRememberTOS(ctx, sc.errorChannel)
+	providerID := sc.unlockIdentity(
+		ctx.String(config.FlagIdentity.Name),
+		ctx.String(config.FlagIdentityPassphrase.Name),
+	)
+	log.Info().Msgf("Unlocked identity: %v", providerID)
+
+	if err := sc.startConfiguredServices(providerID, serviceTypes); err != nil {
 		return err
 	}
 	if err := cp.Start(providerID); err != nil {
@@ -161,7 +164,9 @@ func (sc *serviceCommand) Run(ctx *cli.Context, cp *control.ControlPlane) (err e
 	return <-sc.errorChannel
 }
 
-func (sc *serviceCommand) startConfiguredServices(cfg *config.Config, providerID string, serviceTypes []string) error {
+// startConfiguredServices reads the service options only now, as the API can change them while the identity is being
+// unlocked.
+func (sc *serviceCommand) startConfiguredServices(providerID string, serviceTypes []string) error {
 	requests := make([]contract.ServiceStartRequest, 0, len(serviceTypes))
 	for _, serviceType := range serviceTypes {
 		serviceOpts, err := services.GetStartOptions(serviceType)
@@ -178,8 +183,6 @@ func (sc *serviceCommand) startConfiguredServices(cfg *config.Config, providerID
 		requests = append(requests, startRequest)
 	}
 
-	// Save the selection once, after validating the options and before any service can exit.
-	saveServiceSelection(cfg, serviceTypes)
 	for _, request := range requests {
 		go sc.runService(request)
 	}

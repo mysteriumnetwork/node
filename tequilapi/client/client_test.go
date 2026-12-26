@@ -90,6 +90,20 @@ func TestConnectionErrorIsReturnedByClientInsteadOfDoubleParsing(t *testing.T) {
 	assert.True(t, responseBody.Closed)
 }
 
+func TestOnlyServiceStartSavesTheSelection(t *testing.T) {
+	var requests []string
+	client := Client{http: &httpClient{http: requestDoer(func(req *http.Request) (*http.Response, error) {
+		requests = append(requests, req.Method+" "+req.URL.RequestURI())
+		return &http.Response{StatusCode: http.StatusCreated, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	}), baseURL: "http://node"}}
+
+	_, err := client.ServiceStart(contract.ServiceStartRequest{})
+	assert.NoError(t, err)
+	_, err = client.ServiceRestore(contract.ServiceStartRequest{})
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"POST /services", "POST /services?ignore_user_config=true"}, requests)
+}
+
 func mockHTTPClient(t *testing.T, method, url string, statusCode int, response string) httpClientInterface {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, method, r.Method)
