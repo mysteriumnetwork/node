@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -39,10 +38,10 @@ import (
 	"github.com/mysteriumnetwork/node/core/discovery/proposal"
 	"github.com/mysteriumnetwork/node/core/service"
 	"github.com/mysteriumnetwork/node/core/service/servicestate"
+	"github.com/mysteriumnetwork/node/eventbus"
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/market"
 	"github.com/mysteriumnetwork/node/services"
-	"github.com/mysteriumnetwork/node/tequilapi/client"
 	"github.com/mysteriumnetwork/node/tequilapi/contract"
 	"github.com/stretchr/testify/assert"
 )
@@ -133,12 +132,6 @@ var fakeOptionsParser = map[string]services.ServiceOptionsParser{
 	},
 }
 
-type mockTequilaApiClient struct{}
-
-func (c *mockTequilaApiClient) Post(path string, payload interface{}) (*http.Response, error) {
-	return nil, nil
-}
-
 func Test_AddRoutesForServiceAddsRoutes(t *testing.T) {
 	router := summonTestGin()
 	err := AddRoutesForService(&mockServiceManager{}, fakeOptionsParser, &mockProposalRepository{
@@ -146,7 +139,7 @@ func Test_AddRoutesForServiceAddsRoutes(t *testing.T) {
 			PricePerHour: big.NewInt(500_000_000_000_000_000),
 			PricePerGiB:  big.NewInt(1_000_000_000_000_000_000),
 		},
-	}, nil)(router)
+	}, false)(router)
 	assert.NoError(t, err)
 	tests := []struct {
 		method         string
@@ -295,7 +288,7 @@ func Test_ServiceStartInvalidType(t *testing.T) {
 	resp := httptest.NewRecorder()
 
 	g := summonTestGin()
-	err := AddRoutesForService(&mockServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, nil)(g)
+	err := AddRoutesForService(&mockServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, false)(g)
 	assert.NoError(t, err)
 
 	g.ServeHTTP(resp, req)
@@ -313,7 +306,7 @@ func (*exitedServiceManager) Service(service.ID) *service.Instance { return nil 
 
 func Test_ServiceStart_ExitedDuringStartup(t *testing.T) {
 	g := summonTestGin()
-	err := AddRoutesForService(&exitedServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, nil)(g)
+	err := AddRoutesForService(&exitedServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, false)(g)
 	assert.NoError(t, err)
 	req := httptest.NewRequest(http.MethodPost, "/services", strings.NewReader(`{"provider_id":"node1","type":"testprotocol"}`))
 	resp := httptest.NewRecorder()
@@ -326,10 +319,11 @@ func Test_ServiceStart_ExitedDuringStartup(t *testing.T) {
 // poolServiceManager keeps the running services and refuses to stop monitoring, like the real one.
 type poolServiceManager struct {
 	mockServiceManager
-	mu       sync.Mutex
-	started  int
-	running  []*service.Instance
-	failStop string // Stopping a service of this type ends with an error.
+	mu        sync.Mutex
+	started   int
+	running   []*service.Instance
+	failStart string // A service of this type cannot be started.
+	failStop  string // Stopping a service of this type ends with an error.
 	// Called once, to let another request go on in the middle of the current one.
 	afterStop, afterList, afterLookup func()
 }
@@ -337,6 +331,9 @@ type poolServiceManager struct {
 func (m *poolServiceManager) Start(providerID identity.Identity, serviceType string, _ []string, _ service.Options) (service.ID, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if serviceType == m.failStart {
+		return "", errors.New("no network")
+	}
 	m.started++
 	instance := service.NewInstance(providerID, serviceType, mockServiceOptions, mockProposal, servicestate.Running, nil, nil, nil)
 	instance.ID = service.ID(fmt.Sprintf("%s-%d", serviceType, m.started))
@@ -431,14 +428,11 @@ func newSelectionAPI(t *testing.T, selected string) *selectionAPI {
 	// The command line has a list of its own, which must not be saved.
 	config.Current.SetCLI(config.FlagActiveServices.Name, "openvpn")
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		callOnce(&api.duringSave)
-		api.engine.ServeHTTP(w, r)
-	}))
-	t.Cleanup(server.Close)
-	addr := server.Listener.Addr().(*net.TCPAddr)
+	eventBus := eventbus.New()
+	config.Current.EnableEventPublishing(eventBus)
+	assert.NoError(t, eventBus.Subscribe(config.AppTopicConfig(config.FlagActiveServices.Name), func(interface{}) { callOnce(&api.duringSave) }))
 	assert.NoError(t, AddRoutesForConfig(api.engine))
-	assert.NoError(t, AddRoutesForService(api.manager, services.JSONParsersByType, api.prices, client.NewClient(addr.IP.String(), addr.Port))(api.engine))
+	assert.NoError(t, AddRoutesForService(api.manager, services.JSONParsersByType, api.prices, false)(api.engine))
 	return api
 }
 
@@ -540,7 +534,9 @@ func Test_ServiceSelection_StartsFromTheRunningServicesAfterAReset(t *testing.T)
 
 	assert.Equal(t, http.StatusOK, api.request(http.MethodPost, "/config/user", `{"data":{"active-services":null}}`))
 	assert.Equal(t, http.StatusInternalServerError, api.stop("monitoring"))
+	assert.Equal(t, http.StatusAccepted, api.stop("quic_scraping"))
 	assert.NotContains(t, config.Current.GetUserConfig(), config.FlagActiveServices.Name)
+	assert.Equal(t, http.StatusCreated, api.start("quic_scraping"))
 	assert.Equal(t, http.StatusCreated, api.start("wireguard"))
 	assert.ElementsMatch(t, []string{"dvpn", "monitoring", "scraping", "wireguard"}, strings.Split(api.saved(), ","))
 
@@ -552,6 +548,56 @@ func Test_ServiceSelection_StartsFromTheRunningServicesAfterAReset(t *testing.T)
 	assert.Equal(t, http.StatusOK, api.request(http.MethodPost, "/config/user", `{"data":{"active-services":""}}`))
 	assert.Equal(t, http.StatusCreated, api.start("noop"))
 	assert.Equal(t, "noop", api.saved())
+}
+
+func Test_ServiceSelection_QUICCompanionOnDesktop(t *testing.T) {
+	api := newSelectionAPI(t, "quic_scraping,noop")
+	assert.Equal(t, http.StatusCreated, api.start("scraping"))
+	assert.Equal(t, "quic_scraping,noop,scraping", api.saved())
+	assert.Equal(t, http.StatusAccepted, api.stop("scraping"))
+	assert.Equal(t, "noop", api.saved())
+
+	assert.Equal(t, http.StatusOK, api.request(http.MethodPost, "/config/user", `{"data":{"active-services":"quic_scraping,noop"}}`))
+	assert.Equal(t, http.StatusCreated, api.start("scraping", notSaved))
+	assert.Equal(t, http.StatusAccepted, api.stop("scraping"))
+	assert.Equal(t, "noop", api.saved())
+
+	// The start is answered with an error, so it is not saved.
+	api.manager.failStart = "quic_scraping"
+	assert.Equal(t, http.StatusInternalServerError, api.start("scraping"))
+	assert.Equal(t, "noop", api.saved())
+}
+
+func Test_ServiceSelection_QUICCompanionOnAndroid(t *testing.T) {
+	api := newSelectionAPI(t, "scraping,noop")
+	api.engine = summonTestGin()
+	assert.NoError(t, AddRoutesForConfig(api.engine))
+	assert.NoError(t, AddRoutesForService(api.manager, services.JSONParsersByType, api.prices, true)(api.engine))
+
+	// Scraping was selected already, but its companion was not.
+	assert.Equal(t, http.StatusCreated, api.start("scraping"))
+	assert.Equal(t, "noop,scraping,quic_scraping", api.saved())
+	assert.Equal(t, http.StatusAccepted, api.stop("quic_scraping"))
+	assert.Equal(t, "noop,scraping", api.saved())
+	assert.Equal(t, http.StatusCreated, api.start("quic_scraping"))
+	assert.Equal(t, "noop,scraping,quic_scraping", api.saved())
+	assert.Equal(t, http.StatusAccepted, api.stop("scraping"))
+	assert.Equal(t, "noop", api.saved())
+
+	// Scraping runs, although its companion could not be started.
+	api.manager.failStart = "quic_scraping"
+	assert.Equal(t, http.StatusInternalServerError, api.start("scraping", notSaved))
+	assert.Equal(t, http.StatusAccepted, api.stop("scraping", notSaved))
+	assert.Equal(t, "noop", api.saved())
+	assert.Equal(t, http.StatusInternalServerError, api.start("scraping"))
+	assert.Equal(t, "noop,scraping", api.saved())
+	assert.Equal(t, http.StatusAccepted, api.stop("scraping"))
+	assert.Equal(t, "noop", api.saved())
+	api.manager.failStart = ""
+
+	assert.Equal(t, http.StatusOK, api.request(http.MethodPost, "/config/user", `{"data":{"active-services":null}}`))
+	assert.Equal(t, http.StatusCreated, api.start("scraping"))
+	assert.ElementsMatch(t, []string{"scraping", "quic_scraping"}, strings.Split(api.saved(), ","))
 }
 
 func Test_ServiceSelection_OverlappingRequests(t *testing.T) {
@@ -644,7 +690,7 @@ func Test_ServiceStart_InvalidType(t *testing.T) {
 	resp := httptest.NewRecorder()
 
 	g := summonTestGin()
-	err := AddRoutesForService(&mockServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, nil)(g)
+	err := AddRoutesForService(&mockServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, false)(g)
 	assert.NoError(t, err)
 
 	g.ServeHTTP(resp, req)
@@ -669,7 +715,7 @@ func Test_ServiceStart_InvalidOptions(t *testing.T) {
 	resp := httptest.NewRecorder()
 
 	g := summonTestGin()
-	err := AddRoutesForService(&mockServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, nil)(g)
+	err := AddRoutesForService(&mockServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, false)(g)
 	assert.NoError(t, err)
 
 	g.ServeHTTP(resp, req)
@@ -694,7 +740,7 @@ func Test_ServiceStartAlreadyRunning(t *testing.T) {
 	resp := httptest.NewRecorder()
 
 	g := summonTestGin()
-	err := AddRoutesForService(&mockServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, nil)(g)
+	err := AddRoutesForService(&mockServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, false)(g)
 	assert.NoError(t, err)
 
 	g.ServeHTTP(resp, req)
@@ -708,7 +754,7 @@ func Test_ServiceStatus_NotFoundIsReturnedWhenNotStarted(t *testing.T) {
 	resp := httptest.NewRecorder()
 
 	g := summonTestGin()
-	err := AddRoutesForService(&mockServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, nil)(g)
+	err := AddRoutesForService(&mockServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, false)(g)
 	assert.NoError(t, err)
 
 	g.ServeHTTP(resp, req)
@@ -730,7 +776,7 @@ func Test_ServiceGetReturnsServiceInfo(t *testing.T) {
 				PricePerGiB:  big.NewInt(1_000_000_000_000_000_000),
 			},
 		},
-		nil,
+		false,
 	)(g)
 	assert.NoError(t, err)
 
@@ -786,7 +832,7 @@ func Test_ServiceCreate_Returns400ErrorIfRequestBodyIsNotJSON(t *testing.T) {
 	resp := httptest.NewRecorder()
 
 	g := summonTestGin()
-	err := AddRoutesForService(&mockServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, nil)(g)
+	err := AddRoutesForService(&mockServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, false)(g)
 	assert.NoError(t, err)
 
 	g.ServeHTTP(resp, req)
@@ -800,7 +846,7 @@ func Test_ServiceCreate_Returns422ErrorIfRequestBodyIsMissingFieldValues(t *test
 	resp := httptest.NewRecorder()
 
 	g := summonTestGin()
-	err := AddRoutesForService(&mockServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, nil)(g)
+	err := AddRoutesForService(&mockServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, false)(g)
 	assert.NoError(t, err)
 
 	g.ServeHTTP(resp, req)
@@ -834,7 +880,7 @@ func Test_ServiceStart_WithAccessPolicy(t *testing.T) {
 			PricePerHour: big.NewInt(500_000_000_000_000_000),
 			PricePerGiB:  big.NewInt(1_000_000_000_000_000_000),
 		},
-	}, nil)(g)
+	}, false)(g)
 	assert.NoError(t, err)
 
 	g.ServeHTTP(resp, req)
@@ -918,7 +964,7 @@ func Test_ServiceStart_ReturnsBadRequest_WithUnknownParams(t *testing.T) {
 	resp := httptest.NewRecorder()
 
 	g := summonTestGin()
-	err := AddRoutesForService(&mockServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, nil)(g)
+	err := AddRoutesForService(&mockServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, false)(g)
 	assert.NoError(t, err)
 
 	g.ServeHTTP(resp, req)

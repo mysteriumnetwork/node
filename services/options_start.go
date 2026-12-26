@@ -27,6 +27,7 @@ import (
 	"github.com/mysteriumnetwork/node/services/monitoring"
 	"github.com/mysteriumnetwork/node/services/noop"
 	"github.com/mysteriumnetwork/node/services/openvpn"
+	"github.com/mysteriumnetwork/node/services/quic"
 	"github.com/mysteriumnetwork/node/services/scraping"
 	"github.com/mysteriumnetwork/node/services/wireguard"
 	"github.com/urfave/cli/v2"
@@ -49,7 +50,7 @@ func GetStartOptions(serviceType string) (opts StartOptions, err error) {
 		opts.AccessPolicyList = getPolicies(config.FlagWireguardAccessPolicies, config.FlagAccessPolicyList)
 	case noop.ServiceType:
 		opts.AccessPolicyList = getPolicies(config.FlagNoopAccessPolicies, config.FlagAccessPolicyList)
-	case scraping.ServiceType:
+	case scraping.ServiceType, quic.ServiceType:
 		opts.AccessPolicyList = []string{"mysterium"}
 	case datatransfer.ServiceType:
 		opts.AccessPolicyList = []string{"mysterium"}
