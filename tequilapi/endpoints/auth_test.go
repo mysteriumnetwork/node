@@ -47,7 +47,7 @@ func TestChangePassword_ReplacesTokens(t *testing.T) {
 	call := func(method, path, token, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		if token != "" {
-			req.AddCookie(&http.Cookie{Name: auth.JWTCookieName, Value: token})
+			req.AddCookie(&http.Cookie{Name: jwtAuth.CookieName(), Value: token})
 		}
 		resp := httptest.NewRecorder()
 		router.ServeHTTP(resp, req)

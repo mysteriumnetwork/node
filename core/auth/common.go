@@ -25,8 +25,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// TokenFromContext retrieve token from request Header or Cookie
-func TokenFromContext(c *gin.Context) (string, error) {
+// TokenFromContext retrieve token from request Header or from the Cookie with the given name
+func TokenFromContext(c *gin.Context, cookieName string) (string, error) {
 	token, err := fromHeader(c)
 	if err != nil {
 		return "", err
@@ -35,7 +35,7 @@ func TokenFromContext(c *gin.Context) (string, error) {
 		return token, nil
 	}
 
-	return fromCookie(c)
+	return fromCookie(c, cookieName)
 }
 
 func fromHeader(c *gin.Context) (string, error) {
@@ -52,8 +52,8 @@ func fromHeader(c *gin.Context) (string, error) {
 	return authHeaderParts[1], nil
 }
 
-func fromCookie(c *gin.Context) (string, error) {
-	token, err := c.Cookie(JWTCookieName)
+func fromCookie(c *gin.Context, cookieName string) (string, error) {
+	token, err := c.Cookie(cookieName)
 	if err == http.ErrNoCookie {
 		// No error, just no token
 		return "", nil
