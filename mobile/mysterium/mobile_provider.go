@@ -67,15 +67,20 @@ func (mb *MobileNode) StartProvider() {
 	log.Info().Msgf("Unlocked identity: %v", providerID)
 
 	// On the first run this is the default, scraping. A saved empty list means that the user has switched everything off.
-	serviceTypes := selectedServices(config.FlagActiveServices.Name)
+	serviceTypes := services.SplitTypes(config.Current.GetString(config.FlagActiveServices.Name))
 	if _, ok := config.Current.GetUserConfig()[config.FlagStoppedServices.Name]; ok && len(serviceTypes) == 0 {
 		// Only earlier versions saved this setting. Their StopProvider moved the selection there, and lost it if nothing
 		// was running.
-		serviceTypes = selectedServices(config.FlagStoppedServices.Name)
+		serviceTypes = services.SplitTypes(config.Current.GetString(config.FlagStoppedServices.Name))
 		if len(serviceTypes) == 0 && config.Current.GetString(contract.TermsProviderAgreed) == "" {
 			serviceTypes = []string{scraping.ServiceType}
 		}
 	}
+	// The node page can start and save monitoring, but it cannot be stopped, so it would run on while the provider is
+	// stopped. Left out only now, because a list that contains nothing else is not a lost selection.
+	serviceTypes = slices.DeleteFunc(serviceTypes, func(serviceType string) bool {
+		return serviceType == monitoring.ServiceType
+	})
 
 	config.Current.RemoveUser(config.FlagStoppedServices.Name)
 	setUserConfigRaw(config.FlagActiveServices.Name, strings.Join(serviceTypes, ","))
@@ -124,14 +129,6 @@ func (mb *MobileNode) StopProvider() {
 			log.Error().Err(err).Msg("servicesManager.Stop failed")
 		}
 	}
-}
-
-// selectedServices leaves out monitoring, which the node page can start and save. It cannot be stopped, so it would run
-// on while the provider is stopped.
-func selectedServices(setting string) []string {
-	return slices.DeleteFunc(services.SplitTypes(config.Current.GetString(setting)), func(serviceType string) bool {
-		return serviceType == monitoring.ServiceType
-	})
 }
 
 // SetFlagLauncherVersion sets LauncherVersion flag value, which is reported to Prometheus

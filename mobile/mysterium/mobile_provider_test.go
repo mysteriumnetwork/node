@@ -301,7 +301,11 @@ func TestStartProviderSelection(t *testing.T) {
 		{"nothing selected in an earlier version", "active-services = ''\nstopped-services = ''\n[terms]\nprovider-agreed = true", ""},
 		{"everything switched off", "active-services = ''", ""},
 		{"only monitoring left", "active-services = 'monitoring'", ""},
-		{"stopped by an earlier version, then monitoring switched on", "active-services = 'monitoring'\nstopped-services = 'dvpn,monitoring'", "dvpn"},
+		{"only monitoring active in an earlier version", "active-services = 'monitoring'\nstopped-services = ''", ""},
+		{"only monitoring stopped by an earlier version", "active-services = ''\nstopped-services = 'monitoring'", ""},
+		{"everything but monitoring switched off in an earlier version", "active-services = 'monitoring'\nstopped-services = 'dvpn'", ""},
+		{"stopped with monitoring by an earlier version", "active-services = ''\nstopped-services = 'dvpn,monitoring'", "dvpn"},
+		{"monitoring in the list twice", "active-services = 'monitoring, dvpn,monitoring'\nstopped-services = ''", "dvpn"},
 		{"unsupported on mobile", "active-services = 'wireguard,dvpn,unknown,data_transfer'", "wireguard,dvpn,unknown,data_transfer"},
 	}
 	for _, tt := range tests {

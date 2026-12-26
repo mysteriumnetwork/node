@@ -206,7 +206,7 @@ func (se *ServiceEndpoint) ServiceStart(c *gin.Context) {
 			sr.Options,
 		)
 		if err != nil && se.savesQUICCompanion && !ignoreUserConfig {
-			// Scraping runs without its companion. Otherwise it would be missing after the next pause.
+			// Scraping runs, but its companion does not. Without this, scraping would not be saved and be missing after a restart.
 			if instance := se.serviceManager.Service(id); instance != nil {
 				se.saveServiceSelection(instance, true)
 			}
