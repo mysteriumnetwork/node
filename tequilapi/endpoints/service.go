@@ -43,6 +43,7 @@ type ServiceEndpoint struct {
 	serviceManager     ServiceManager
 	optionsParser      map[string]services.ServiceOptionsParser
 	proposalRepository proposalRepository
+	savesQUICCompanion bool
 	activeServicesMu   sync.Mutex
 }
 
@@ -53,12 +54,14 @@ var (
 	serviceOptionsInvalid struct{}
 )
 
-// NewServiceEndpoint creates and returns service endpoint
-func NewServiceEndpoint(serviceManager ServiceManager, optionsParser map[string]services.ServiceOptionsParser, proposalRepository proposalRepository) *ServiceEndpoint {
+// NewServiceEndpoint creates and returns service endpoint. With savesQUICCompanion, the QUIC companion of scraping is
+// part of the saved selection, for a node that does not start its services through this endpoint.
+func NewServiceEndpoint(serviceManager ServiceManager, optionsParser map[string]services.ServiceOptionsParser, proposalRepository proposalRepository, savesQUICCompanion bool) *ServiceEndpoint {
 	return &ServiceEndpoint{
 		serviceManager:     serviceManager,
 		optionsParser:      optionsParser,
 		proposalRepository: proposalRepository,
+		savesQUICCompanion: savesQUICCompanion,
 	}
 }
 
@@ -194,6 +197,7 @@ func (se *ServiceEndpoint) ServiceStart(c *gin.Context) {
 		c.Error(apierror.Internal("Cannot start service: "+err.Error(), contract.ErrCodeServiceStart))
 		return
 	}
+	ignoreUserConfig, _ := strconv.ParseBool(c.Query("ignore_user_config"))
 	if sr.Type == "scraping" {
 		_, err := se.serviceManager.Start(
 			identity.FromAddress(sr.ProviderID),
@@ -201,6 +205,12 @@ func (se *ServiceEndpoint) ServiceStart(c *gin.Context) {
 			sr.AccessPolicies.IDs,
 			sr.Options,
 		)
+		if err != nil && se.savesQUICCompanion && !ignoreUserConfig {
+			// Scraping runs without its companion. Otherwise it would be missing after the next pause.
+			if instance := se.serviceManager.Service(id); instance != nil {
+				se.saveServiceSelection(instance, true)
+			}
+		}
 		if err == service.ErrorLocation {
 			c.Error(apierror.Unprocessable("Cannot detect location", contract.ErrCodeServiceLocation))
 			return
@@ -223,7 +233,7 @@ func (se *ServiceEndpoint) ServiceStart(c *gin.Context) {
 		return
 	}
 
-	if ignoreUserConfig, _ := strconv.ParseBool(c.Query("ignore_user_config")); !ignoreUserConfig {
+	if !ignoreUserConfig {
 		se.saveServiceSelection(instance, true)
 	}
 
@@ -290,7 +300,7 @@ func (se *ServiceEndpoint) saveServiceSelection(instance *service.Instance, star
 	running := se.runningTypes()
 	saved, isSaved := config.Current.GetUserConfig()[config.FlagActiveServices.Name].(string)
 	switch {
-	case instance.Type == "quic_scraping" && (started || !isSaved):
+	case !se.savesQUICCompanion && instance.Type == "quic_scraping" && (started || !isSaved):
 		return // Scraping starts its QUIC companion automatically.
 	case started && se.serviceManager.Service(instance.ID) == nil:
 		return // It has exited, or another request has stopped it.
@@ -303,17 +313,19 @@ func (se *ServiceEndpoint) saveServiceSelection(instance *service.Instance, star
 	selected := running
 	if isSaved {
 		selected = services.SplitTypes(saved)
-		if slices.Contains(selected, instance.Type) == started {
+		switched := []string{instance.Type}
+		if instance.Type == "scraping" && (!started || slices.Contains(running, "quic_scraping")) {
+			switched = append(switched, "quic_scraping")
+		}
+		if !slices.ContainsFunc(switched, func(name string) bool { return slices.Contains(selected, name) != started }) {
 			return
 		}
 		// Unknown names are removed as well, as the node refuses to start with them.
 		selected = slices.DeleteFunc(selected, func(name string) bool {
-			return name == instance.Type || !services.IsTypeValid(name) ||
-				// The Android provider also saves the QUIC companion, which has been stopped together with scraping.
-				!started && instance.Type == "scraping" && name == "quic_scraping"
+			return slices.Contains(switched, name) || !services.IsTypeValid(name)
 		})
 		if started {
-			selected = append(selected, instance.Type)
+			selected = append(selected, switched...)
 		}
 	}
 	config.Current.SetUser(config.FlagActiveServices.Name, strings.Join(selected, ","))
@@ -322,11 +334,11 @@ func (se *ServiceEndpoint) saveServiceSelection(instance *service.Instance, star
 	}
 }
 
-// runningTypes leaves out the QUIC companion of scraping, which is never saved.
+// runningTypes leaves out the QUIC companion of scraping if it is not saved.
 func (se *ServiceEndpoint) runningTypes() []string {
 	var types []string
 	for _, instance := range se.serviceManager.List(false) {
-		if instance.Type != "quic_scraping" && !slices.Contains(types, instance.Type) {
+		if (se.savesQUICCompanion || instance.Type != "quic_scraping") && !slices.Contains(types, instance.Type) {
 			types = append(types, instance.Type)
 		}
 	}
@@ -347,8 +359,9 @@ func AddRoutesForService(
 	serviceManager ServiceManager,
 	optionsParser map[string]services.ServiceOptionsParser,
 	proposalRepository proposalRepository,
+	savesQUICCompanion bool,
 ) func(*gin.Engine) error {
-	serviceEndpoint := NewServiceEndpoint(serviceManager, optionsParser, proposalRepository)
+	serviceEndpoint := NewServiceEndpoint(serviceManager, optionsParser, proposalRepository, savesQUICCompanion)
 
 	return func(e *gin.Engine) error {
 		g := e.Group("/services")

@@ -43,7 +43,6 @@ import (
 	"github.com/mysteriumnetwork/node/mocks"
 	"github.com/mysteriumnetwork/node/p2p"
 	"github.com/mysteriumnetwork/node/services"
-	"github.com/mysteriumnetwork/node/tequilapi/contract"
 	"github.com/mysteriumnetwork/node/tequilapi/endpoints"
 	"github.com/mysteriumnetwork/node/utils/netutil"
 )
@@ -134,7 +133,7 @@ func (p *testProvider) restartApp() {
 			localcopy.NewOracle(nil, "", time.Hour, false), nil, providerListener{}, nil, nil, p.network),
 	}
 	p.api = gin.New()
-	require.NoError(p.t, endpoints.AddRoutesForService(p.servicesManager, services.JSONParsersByType, providerPrices{})(p.api))
+	require.NoError(p.t, endpoints.AddRoutesForService(p.servicesManager, services.JSONParsersByType, providerPrices{}, true)(p.api))
 }
 
 func (p *testProvider) request(method, path, body string) int {
@@ -168,12 +167,12 @@ func (p *testProvider) requireRunning(want ...string) {
 	require.Equal(p.t, want, running)
 }
 
-func (p *testProvider) requireSaved(active, stopped string) {
+func (p *testProvider) requireSaved(active string) {
 	p.t.Helper()
 	saved := config.NewConfig()
 	require.NoError(p.t, saved.LoadUserConfig(p.path))
-	require.Equal(p.t, active, saved.GetString(config.FlagActiveServices.Name))
-	require.Equal(p.t, stopped, saved.GetString(config.FlagStoppedServices.Name))
+	require.Equal(p.t, active, saved.GetUserConfig()[config.FlagActiveServices.Name])
+	require.NotContains(p.t, saved.GetUserConfig(), config.FlagStoppedServices.Name)
 }
 
 func TestProviderKeepsItsServices(t *testing.T) {
@@ -185,14 +184,14 @@ func TestProviderKeepsItsServices(t *testing.T) {
 	p.requireRunning()
 	p.StopProvider()
 	p.StopProvider()
-	p.requireSaved(all, "")
+	p.requireSaved(all)
 
 	p.network.err = nil
 	p.StartProvider()
 	p.requireRunning("data_transfer", "dvpn", "scraping")
 	p.StopProvider()
 	p.requireRunning()
-	p.requireSaved(all, "")
+	p.requireSaved(all)
 }
 
 func TestProviderStopsTheOthersWhenMonitoringRuns(t *testing.T) {
@@ -205,29 +204,28 @@ func TestProviderStopsTheOthersWhenMonitoringRuns(t *testing.T) {
 		// Monitoring cannot be stopped. It must not keep the others running.
 		p.StopProvider()
 		p.requireRunning("monitoring")
-		p.requireSaved("scraping,dvpn", "")
+		p.requireSaved("scraping,dvpn")
 		p.StartProvider()
 		p.requireRunning("dvpn", "monitoring", "scraping")
-		p.requireSaved("scraping,dvpn", "")
+		p.requireSaved("scraping,dvpn")
 	}
 
 	// It runs only until the app is restarted, even if it is the only service that is still selected.
 	p.switchOff("scraping")
 	p.switchOff("dvpn")
-	config.Current.SetUser(contract.TermsProviderAgreed, "0.0.53")
 	config.Current.SetUser(config.FlagActiveServices.Name, "monitoring")
 	require.NoError(t, config.Current.SaveUserConfig())
 	p.restartApp()
 	p.StartProvider()
 	p.requireRunning()
-	p.requireSaved("", "")
+	p.requireSaved("")
 }
 
 func TestProviderKeepsServicesSwitchedThroughTheAPI(t *testing.T) {
 	p := newTestProvider(t, "active-services = 'scraping,dvpn'")
 	p.StartProvider()
 	p.switchOff("dvpn")
-	p.requireSaved("scraping", "")
+	p.requireSaved("scraping")
 	p.StopProvider()
 	p.StartProvider()
 	p.requireRunning("scraping")
@@ -245,10 +243,14 @@ func TestProviderKeepsServicesSwitchedThroughTheAPI(t *testing.T) {
 	p.StartProvider()
 	p.requireRunning("dvpn", "scraping")
 
+	// Nothing is selected any more. This is not a first run.
 	p.switchOff("scraping")
 	p.switchOff("dvpn")
-	config.Current.SetUser(contract.TermsProviderAgreed, "0.0.53")
+	p.requireSaved("")
 	p.StopProvider()
+	p.StartProvider()
+	p.requireRunning()
+	p.restartApp()
 	p.StartProvider()
 	p.requireRunning()
 }
@@ -258,10 +260,14 @@ func TestProviderKeepsTheQUICCompanionWithScraping(t *testing.T) {
 	p.StartProvider()
 	p.switchOn("scraping")
 	p.requireRunning("dvpn", "quic_scraping", "scraping")
+	p.requireSaved("dvpn,scraping,quic_scraping")
 
+	// Android can end the app without a call of StopProvider.
+	p.restartApp()
+	p.StartProvider()
+	p.requireRunning("dvpn", "quic_scraping", "scraping")
 	p.StopProvider()
 	p.requireRunning()
-	p.requireSaved("dvpn,scraping,quic_scraping", "")
 	p.StartProvider()
 	p.requireRunning("dvpn", "quic_scraping", "scraping")
 	for _, instance := range p.servicesManager.List(false) {
@@ -269,9 +275,9 @@ func TestProviderKeepsTheQUICCompanionWithScraping(t *testing.T) {
 	}
 
 	p.switchOff("dvpn")
-	p.requireSaved("scraping,quic_scraping", "")
+	p.requireSaved("scraping,quic_scraping")
 	p.switchOff("scraping")
-	p.requireSaved("", "")
+	p.requireSaved("")
 	p.switchOn("dvpn")
 	p.StopProvider()
 	p.restartApp()
@@ -279,10 +285,11 @@ func TestProviderKeepsTheQUICCompanionWithScraping(t *testing.T) {
 	p.requireRunning("dvpn")
 
 	p.switchOn("scraping")
+	p.switchOff("quic_scraping")
+	p.requireSaved("dvpn,scraping")
 	p.StopProvider()
 	p.StartProvider()
-	p.switchOff("quic_scraping")
-	p.requireSaved("dvpn,scraping", "")
+	p.requireRunning("dvpn", "scraping")
 }
 
 func TestStartProviderSelection(t *testing.T) {
@@ -290,7 +297,10 @@ func TestStartProviderSelection(t *testing.T) {
 		{"first run", "", "scraping"},
 		{"stopped by an earlier version", "active-services = ''\nstopped-services = 'dvpn,data_transfer'", "dvpn,data_transfer"},
 		{"left over from an earlier version", "active-services = 'dvpn'\nstopped-services = 'data_transfer'", "dvpn"},
-		{"first run with monitoring", "active-services = 'monitoring'", "scraping"},
+		{"selection lost by an earlier version", "active-services = ''\nstopped-services = ''", "scraping"},
+		{"nothing selected in an earlier version", "active-services = ''\nstopped-services = ''\n[terms]\nprovider-agreed = true", ""},
+		{"everything switched off", "active-services = ''", ""},
+		{"only monitoring left", "active-services = 'monitoring'", ""},
 		{"stopped by an earlier version, then monitoring switched on", "active-services = 'monitoring'\nstopped-services = 'dvpn,monitoring'", "dvpn"},
 		{"unsupported on mobile", "active-services = 'wireguard,dvpn,unknown,data_transfer'", "wireguard,dvpn,unknown,data_transfer"},
 	}
@@ -299,7 +309,7 @@ func TestStartProviderSelection(t *testing.T) {
 			p := newTestProvider(t, tt.settings)
 			p.StopProvider()
 			p.StartProvider()
-			p.requireSaved(tt.active, "")
+			p.requireSaved(tt.active)
 			for _, serviceType := range []string{"scraping", "dvpn", "data_transfer"} {
 				runs := slices.ContainsFunc(p.servicesManager.List(false), func(i *service.Instance) bool { return i.Type == serviceType })
 				require.Equal(t, strings.Contains(tt.active, serviceType), runs, serviceType)

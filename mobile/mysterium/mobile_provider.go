@@ -66,17 +66,18 @@ func (mb *MobileNode) StartProvider() {
 	)
 	log.Info().Msgf("Unlocked identity: %v", providerID)
 
+	// On the first run this is the default, scraping. A saved empty list means that the user has switched everything off.
 	serviceTypes := selectedServices(config.FlagActiveServices.Name)
-	if len(serviceTypes) == 0 {
-		// StopProvider of earlier versions moved the selection here.
+	if _, ok := config.Current.GetUserConfig()[config.FlagStoppedServices.Name]; ok && len(serviceTypes) == 0 {
+		// Only earlier versions saved this setting. Their StopProvider moved the selection there, and lost it if nothing
+		// was running.
 		serviceTypes = selectedServices(config.FlagStoppedServices.Name)
-	}
-	if len(serviceTypes) == 0 && config.Current.GetString(contract.TermsProviderAgreed) == "" {
-		// on the first run enable data scraping service
-		serviceTypes = []string{scraping.ServiceType}
+		if len(serviceTypes) == 0 && config.Current.GetString(contract.TermsProviderAgreed) == "" {
+			serviceTypes = []string{scraping.ServiceType}
+		}
 	}
 
-	setUserConfigRaw(config.FlagStoppedServices.Name, "")
+	config.Current.RemoveUser(config.FlagStoppedServices.Name)
 	setUserConfigRaw(config.FlagActiveServices.Name, strings.Join(serviceTypes, ","))
 	config.Current.SaveUserConfig()
 
@@ -116,21 +117,7 @@ func (mb *MobileNode) StopProvider() {
 	mb.providerMu.Lock()
 	defer mb.providerMu.Unlock()
 
-	running := mb.servicesManager.List(false)
-	selection := services.SplitTypes(config.Current.GetString(config.FlagActiveServices.Name))
-	selected := len(selection)
-	for _, srv := range running {
-		// The QUIC companion of scraping, for example, runs without being selected.
-		if srv.Type != monitoring.ServiceType && !slices.Contains(selection, srv.Type) {
-			selection = append(selection, srv.Type)
-		}
-	}
-	if len(selection) > selected {
-		setUserConfigRaw(config.FlagActiveServices.Name, strings.Join(selection, ","))
-		config.Current.SaveUserConfig()
-	}
-
-	for _, srv := range running {
+	for _, srv := range mb.servicesManager.List(false) {
 		// Go on after an error: monitoring, for example, cannot be stopped.
 		err := mb.servicesManager.Stop(srv.ID)
 		if err != nil && !errors.Is(err, service.ErrNoSuchInstance) {
