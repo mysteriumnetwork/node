@@ -227,7 +227,7 @@ func (se *ServiceEndpoint) ServiceStart(c *gin.Context) {
 	}
 
 	if ignoreUserConfig, _ := strconv.ParseBool(c.Query("ignore_user_config")); !ignoreUserConfig {
-		se.saveServiceSelection(sr.Type, true)
+		se.saveServiceSelection(instance, true)
 	}
 
 	utils.WriteAsJSON(statusResponse, c.Writer)
@@ -259,55 +259,79 @@ func (se *ServiceEndpoint) ServiceStop(c *gin.Context) {
 	}
 
 	err := se.serviceManager.Stop(id)
-	// Also when it failed: the service may have left the pool, and one that still runs stays selected.
+	if err == nil && instance.Type == "scraping" {
+		// Stopped before the save, during which another request can start scraping with a new companion.
+		for _, companion := range se.serviceManager.List(false) {
+			if companion.Type == "quic_scraping" {
+				if err = se.serviceManager.Stop(companion.ID); err != nil {
+					break
+				}
+			}
+		}
+	}
+
+	// Also after an error, as the service can be gone nevertheless.
 	if ignoreUserConfig, _ := strconv.ParseBool(c.Query("ignore_user_config")); !ignoreUserConfig {
-		se.saveServiceSelection(instance.Type, false)
+		se.saveServiceSelection(instance, false)
 	}
 	if err != nil {
 		c.Error(apierror.Internal("Cannot stop service: "+err.Error(), contract.ErrCodeServiceStop))
 		return
 	}
 
-	if instance.Type == "scraping" {
-		for _, instance := range se.serviceManager.List(false) {
-			if instance.Type == "quic_scraping" {
-				if err := se.serviceManager.Stop(instance.ID); err != nil {
-					c.Error(apierror.Internal("Cannot stop service: "+err.Error(), contract.ErrCodeServiceStop))
-					return
-				}
-			}
-		}
-	}
-
 	c.Status(http.StatusAccepted)
 }
 
-// saveServiceSelection adds one service to the saved selection or removes it. The others stay selected
-// although they may not be running: a service can still be starting, or it can have failed.
-func (se *ServiceEndpoint) saveServiceSelection(serviceType string, selected bool) {
+// saveServiceSelection adds a started service to the saved selection or removes a stopped one. It leaves the others
+// alone: one that is not running may still be starting or may have failed, and one that is running may have been
+// started with ignore_user_config.
+func (se *ServiceEndpoint) saveServiceSelection(instance *service.Instance, started bool) {
 	// One change at a time, so that none is lost.
 	se.activeServicesMu.Lock()
 	defer se.activeServicesMu.Unlock()
 
-	saved, _ := config.Current.GetUserConfig()[config.FlagActiveServices.Name].(string)
-	types := slices.DeleteFunc(strings.Split(saved, ","), func(name string) bool { return name == serviceType })
-	if selected {
-		types = append(types, serviceType)
-	}
-	for _, instance := range se.serviceManager.List(false) {
-		types = append(types, instance.Type)
+	running := se.runningTypes()
+	switch {
+	case instance.Type == "quic_scraping":
+		return // Scraping starts its QUIC companion automatically.
+	case started && se.serviceManager.Service(instance.ID) == nil:
+		return // It has exited, or another request has stopped it.
+	case !started && slices.Contains(running, instance.Type):
+		return // It could not be stopped, or another request has started it again.
 	}
 
-	activeServices := make([]string, 0, len(types))
-	for _, name := range types {
-		// Scraping starts its QUIC companion automatically.
-		if name != "" && name != "quic_scraping" && !slices.Contains(activeServices, name) {
-			activeServices = append(activeServices, name)
+	// There is no saved list after a reset through the config API or in a node that was started without services.
+	// Then the running services are saved.
+	selected := running
+	if saved, ok := config.Current.GetUserConfig()[config.FlagActiveServices.Name].(string); ok {
+		selected = services.SplitTypes(saved)
+		if slices.Contains(selected, instance.Type) == started {
+			return
+		}
+		// Unknown names are removed as well, as the node refuses to start with them.
+		selected = slices.DeleteFunc(selected, func(name string) bool {
+			return name == instance.Type || !services.IsTypeValid(name)
+		})
+		if started {
+			selected = append(selected, instance.Type)
 		}
 	}
-	se.tequilaApiClient.SetConfig(map[string]interface{}{
-		config.FlagActiveServices.Name: strings.Join(activeServices, ","),
-	})
+	if err := se.tequilaApiClient.SetConfig(map[string]interface{}{
+		config.FlagActiveServices.Name: strings.Join(selected, ","),
+	}); err != nil {
+		log.Warn().Err(err).Msg("Failed to save the service selection")
+	}
+}
+
+// runningTypes leaves out the QUIC companion of scraping, which is never saved.
+func (se *ServiceEndpoint) runningTypes() []string {
+	var types []string
+	for _, instance := range se.serviceManager.List(false) {
+		if instance.Type != "quic_scraping" && !slices.Contains(types, instance.Type) {
+			types = append(types, instance.Type)
+		}
+	}
+	return types
 }
 
 func (se *ServiceEndpoint) isAlreadyRunning(sr contract.ServiceStartRequest) bool {

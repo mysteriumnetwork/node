@@ -121,12 +121,7 @@ type serviceCommand struct {
 
 // Run runs a command
 func (sc *serviceCommand) Run(ctx *cli.Context, cp *control.ControlPlane) (err error) {
-	serviceTypes := make([]string, 0)
-
-	activeServices := config.Current.GetString(config.FlagActiveServices.Name)
-	if len(activeServices) != 0 {
-		serviceTypes = strings.Split(activeServices, ",")
-	}
+	serviceTypes := services.SplitTypes(config.Current.GetString(config.FlagActiveServices.Name))
 
 	if config.Current.GetString(config.FlagNodeVersion.Name) == "" {
 
@@ -145,9 +140,10 @@ func (sc *serviceCommand) Run(ctx *cli.Context, cp *control.ControlPlane) (err e
 		serviceTypes = append(serviceTypes, "monitoring")
 	}
 
-	requests, err := startRequests(serviceTypes)
-	if err != nil {
-		return err
+	for _, serviceType := range serviceTypes {
+		if !services.IsTypeValid(serviceType) {
+			return errors.Errorf("unknown service type: %q", serviceType)
+		}
 	}
 	// Saved before anything that waits, as the API already accepts requests that change the selection.
 	saveServiceSelection(config.Current, serviceTypes)
@@ -159,35 +155,39 @@ func (sc *serviceCommand) Run(ctx *cli.Context, cp *control.ControlPlane) (err e
 	)
 	log.Info().Msgf("Unlocked identity: %v", providerID)
 
-	sc.startConfiguredServices(providerID, requests)
+	if err := sc.startConfiguredServices(providerID, serviceTypes); err != nil {
+		return err
+	}
 	if err := cp.Start(providerID); err != nil {
 		return err
 	}
 	return <-sc.errorChannel
 }
 
-// startRequests fails when one of the services is unknown.
-func startRequests(serviceTypes []string) ([]contract.ServiceStartRequest, error) {
+// startConfiguredServices reads the service options only now, as the API can change them while the identity is being
+// unlocked.
+func (sc *serviceCommand) startConfiguredServices(providerID string, serviceTypes []string) error {
 	requests := make([]contract.ServiceStartRequest, 0, len(serviceTypes))
 	for _, serviceType := range serviceTypes {
 		serviceOpts, err := services.GetStartOptions(serviceType)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		requests = append(requests, contract.ServiceStartRequest{
+		startRequest := contract.ServiceStartRequest{
+			ProviderID:     providerID,
 			Type:           serviceType,
 			AccessPolicies: &contract.ServiceAccessPolicies{IDs: serviceOpts.AccessPolicyList},
 			Options:        serviceOpts,
-		})
-	}
-	return requests, nil
-}
+		}
 
-func (sc *serviceCommand) startConfiguredServices(providerID string, requests []contract.ServiceStartRequest) {
+		requests = append(requests, startRequest)
+	}
+
 	for _, request := range requests {
-		request.ProviderID = providerID
 		go sc.runService(request)
 	}
+
+	return nil
 }
 
 func saveServiceSelection(cfg *config.Config, serviceTypes []string) {

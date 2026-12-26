@@ -19,6 +19,7 @@ package services
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/pkg/errors"
 
@@ -95,6 +96,11 @@ func TypeJSONParser(serviceType string) (ServiceOptionsParser, error) {
 		return nil, errors.Errorf("unknown service type: %q", serviceType)
 	}
 	return parser, nil
+}
+
+// SplitTypes splits a list of service types at commas and white space, as the list is also typed by hand.
+func SplitTypes(list string) []string {
+	return strings.Fields(strings.ReplaceAll(list, ",", " "))
 }
 
 // IsTypeValid returns true if a given string is valid service type.

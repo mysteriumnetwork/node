@@ -29,10 +29,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/mysteriumnetwork/go-rest/apierror"
 	"github.com/mysteriumnetwork/node/config"
+	"github.com/mysteriumnetwork/node/core/discovery/proposal"
 	"github.com/mysteriumnetwork/node/core/service"
 	"github.com/mysteriumnetwork/node/core/service/servicestate"
 	"github.com/mysteriumnetwork/node/identity"
@@ -319,93 +323,312 @@ func Test_ServiceStart_ExitedDuringStartup(t *testing.T) {
 	assert.Contains(t, resp.Body.String(), contract.ErrCodeServiceStart)
 }
 
-// poolServiceManager uses the service type as the instance ID.
+// poolServiceManager keeps the running services and refuses to stop monitoring, like the real one.
 type poolServiceManager struct {
 	mockServiceManager
-	running []string
-	stopErr error
+	mu       sync.Mutex
+	started  int
+	running  []*service.Instance
+	failStop string // Stopping a service of this type ends with an error.
+	// Called once, to let another request go on in the middle of the current one.
+	afterStop, afterList, afterLookup func()
 }
 
-func (m *poolServiceManager) Start(_ identity.Identity, serviceType string, _ []string, _ service.Options) (service.ID, error) {
-	m.running = append(m.running, serviceType)
-	return service.ID(serviceType), nil
+func (m *poolServiceManager) Start(providerID identity.Identity, serviceType string, _ []string, _ service.Options) (service.ID, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.started++
+	instance := service.NewInstance(providerID, serviceType, mockServiceOptions, mockProposal, servicestate.Running, nil, nil, nil)
+	instance.ID = service.ID(fmt.Sprintf("%s-%d", serviceType, m.started))
+	m.running = append(m.running, instance)
+	return instance.ID, nil
 }
 
 func (m *poolServiceManager) Stop(id service.ID) error {
-	if id == "monitoring" {
+	if strings.HasPrefix(string(id), "monitoring") {
 		return errors.New("monitoring keeps running")
 	}
-	m.running = slices.DeleteFunc(m.running, func(name string) bool { return name == string(id) })
-	return m.stopErr
+	m.mu.Lock()
+	m.running = slices.DeleteFunc(m.running, func(instance *service.Instance) bool { return instance.ID == id })
+	m.mu.Unlock()
+	callOnce(&m.afterStop)
+	if strings.HasPrefix(string(id), m.failStop+"-") {
+		return errors.New("cannot close a channel")
+	}
+	return nil
 }
 
 func (m *poolServiceManager) Service(id service.ID) *service.Instance {
+	defer callOnce(&m.afterLookup)
 	for _, instance := range m.List(false) {
-		if instance.Type == string(id) {
+		if instance.ID == id {
 			return instance
 		}
 	}
 	return nil
 }
 
-func (m *poolServiceManager) List(bool) (list []*service.Instance) {
-	for _, name := range m.running {
-		instance := service.NewInstance(mockProviderID, name, mockServiceOptions, mockProposal, servicestate.Running, nil, nil, nil)
-		instance.ID = service.ID(name)
-		list = append(list, instance)
+func (m *poolServiceManager) List(includeAll bool) []*service.Instance {
+	defer callOnce(&m.afterList)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	list := slices.Clone(m.running)
+	if includeAll {
+		for _, serviceType := range services.Types() {
+			list = append(list, &service.Instance{Type: serviceType})
+		}
 	}
 	return list
 }
 
-func Test_ServiceSelection_KeepsServicesThatAreNotRunning(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.toml")
-	assert.NoError(t, os.WriteFile(path, []byte(`active-services = "scraping,data_transfer,dvpn,monitoring"`), 0600))
+func callOnce(hook *func()) {
+	if call := *hook; call != nil {
+		*hook = nil
+		call()
+	}
+}
+
+// slowPriceRepository lets other requests finish while a start waits for the price.
+type slowPriceRepository struct {
+	mockProposalRepository
+	wait func() error
+}
+
+func (r *slowPriceRepository) EnrichProposalWithPrice(in market.ServiceProposal) (proposal.PricedServiceProposal, error) {
+	if wait := r.wait; wait != nil {
+		r.wait = nil
+		if err := wait(); err != nil {
+			return proposal.PricedServiceProposal{}, err
+		}
+	}
+	return r.mockProposalRepository.EnrichProposalWithPrice(in)
+}
+
+// selectionAPI serves the services and the settings, which are saved to a file.
+type selectionAPI struct {
+	t       *testing.T
+	engine  *gin.Engine
+	manager *poolServiceManager
+	prices  *slowPriceRepository
+	path    string
+	// duringSave is called once, to let another request go on while the selection is written.
+	duringSave func()
+}
+
+func newSelectionAPI(t *testing.T, selected string) *selectionAPI {
+	api := &selectionAPI{
+		t:       t,
+		engine:  summonTestGin(),
+		manager: &poolServiceManager{},
+		prices:  &slowPriceRepository{mockProposalRepository: mockProposalRepository{priceToAdd: market.Price{PricePerHour: big.NewInt(1), PricePerGiB: big.NewInt(1)}}},
+		path:    filepath.Join(t.TempDir(), "config.toml"),
+	}
+	assert.NoError(t, os.WriteFile(api.path, []byte("active-services = '"+selected+"'"), 0600))
 	previous := config.Current
-	defer func() { config.Current = previous }()
+	t.Cleanup(func() { config.Current = previous })
 	config.Current = config.NewConfig()
-	assert.NoError(t, config.Current.LoadUserConfig(path))
+	assert.NoError(t, config.Current.LoadUserConfig(api.path))
 	// The command line has a list of its own, which must not be saved.
 	config.Current.SetCLI(config.FlagActiveServices.Name, "openvpn")
 
-	g := summonTestGin()
-	server := httptest.NewServer(g)
-	defer server.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callOnce(&api.duringSave)
+		api.engine.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
 	addr := server.Listener.Addr().(*net.TCPAddr)
-	// Scraping is still starting and data_transfer has failed.
-	manager := &poolServiceManager{running: []string{"dvpn", "monitoring"}}
-	assert.NoError(t, AddRoutesForConfig(g))
-	repository := &mockProposalRepository{priceToAdd: market.Price{PricePerHour: big.NewInt(1), PricePerGiB: big.NewInt(1)}}
-	assert.NoError(t, AddRoutesForService(manager, services.JSONParsersByType, repository, client.NewClient(addr.IP.String(), addr.Port))(g))
+	assert.NoError(t, AddRoutesForConfig(api.engine))
+	assert.NoError(t, AddRoutesForService(api.manager, services.JSONParsersByType, api.prices, client.NewClient(addr.IP.String(), addr.Port))(api.engine))
+	return api
+}
 
-	request := func(method, path, body string) int {
-		resp := httptest.NewRecorder()
-		g.ServeHTTP(resp, httptest.NewRequest(method, path, strings.NewReader(body)))
-		return resp.Code
+func (api *selectionAPI) request(method, path, body string) int {
+	resp := httptest.NewRecorder()
+	api.engine.ServeHTTP(resp, httptest.NewRequest(method, path, strings.NewReader(body)))
+	return resp.Code
+}
+
+// notSaved is how the node starts the selected services itself.
+const notSaved = "?ignore_user_config=true"
+
+func (api *selectionAPI) start(serviceType string, query ...string) int {
+	return api.request(http.MethodPost, "/services"+strings.Join(query, ""), `{"provider_id":"node1","type":"`+serviceType+`"}`)
+}
+
+func (api *selectionAPI) stop(serviceType string, query ...string) int {
+	for _, instance := range api.manager.List(false) {
+		if instance.Type == serviceType {
+			return api.request(http.MethodDelete, "/services/"+string(instance.ID)+strings.Join(query, ""), "")
+		}
 	}
-	saved := func() string {
-		cfg := config.NewConfig()
-		assert.NoError(t, cfg.LoadUserConfig(path))
-		return cfg.GetString(config.FlagActiveServices.Name)
+	api.t.Errorf("%s is not running", serviceType)
+	return 0
+}
+
+func (api *selectionAPI) saved() string {
+	cfg := config.NewConfig()
+	assert.NoError(api.t, cfg.LoadUserConfig(api.path))
+	return cfg.GetString(config.FlagActiveServices.Name)
+}
+
+func Test_ServiceSelection_ChangesOnlyTheRequestedService(t *testing.T) {
+	const typedByHand = "scraping, data_transfer, dvnp, dvpn, monitoring"
+	api := newSelectionAPI(t, typedByHand)
+	// Scraping is still starting, data_transfer has failed, and wireguard is not meant to be saved.
+	for _, serviceType := range []string{"dvpn", "monitoring", "wireguard"} {
+		assert.Equal(t, http.StatusCreated, api.start(serviceType, notSaved))
+	}
+	assert.Equal(t, http.StatusAccepted, api.stop("dvpn", notSaved))
+	assert.Equal(t, http.StatusCreated, api.start("dvpn", notSaved))
+	assert.Equal(t, typedByHand, api.saved())
+
+	assert.Equal(t, http.StatusAccepted, api.stop("dvpn"))
+	assert.Equal(t, "scraping,data_transfer,monitoring", api.saved(), "dvpn and the misspelled name should be gone")
+	assert.Equal(t, http.StatusCreated, api.start("noop"))
+	assert.Equal(t, "scraping,data_transfer,monitoring,noop", api.saved())
+
+	// A start that is answered with an error is not saved, as the same error would end the node at its next startup.
+	api.prices.wait = func() error { return errors.New("no price") }
+	assert.Equal(t, http.StatusInternalServerError, api.start("openvpn"))
+	assert.Equal(t, "scraping,data_transfer,monitoring,noop", api.saved())
+
+	// It has exited before the start is saved, but it was selected already.
+	api.prices.wait = func() error {
+		assert.Equal(t, http.StatusAccepted, api.stop("data_transfer", notSaved))
+		return nil
+	}
+	assert.Equal(t, http.StatusCreated, api.start("data_transfer"))
+	assert.Equal(t, "scraping,data_transfer,monitoring,noop", api.saved())
+
+	// The service is gone, although stopping it failed.
+	api.manager.failStop = "noop"
+	assert.Equal(t, http.StatusInternalServerError, api.stop("noop"))
+	assert.Equal(t, "scraping,data_transfer,monitoring", api.saved())
+
+	assert.Equal(t, http.StatusCreated, api.start("quic_scraping"))
+	assert.Equal(t, "scraping,data_transfer,monitoring", api.saved())
+	assert.Equal(t, http.StatusCreated, api.start("scraping"))
+	assert.Equal(t, "scraping,data_transfer,monitoring", api.saved())
+	assert.Equal(t, http.StatusAccepted, api.stop("scraping"))
+	assert.Equal(t, "data_transfer,monitoring", api.saved())
+	assert.Len(t, api.manager.running, 3, "only monitoring, openvpn and wireguard should run, without the QUIC companion")
+
+	// Scraping is also removed when it or its QUIC companion fails to stop.
+	for _, serviceType := range []string{"scraping", "quic_scraping"} {
+		api.manager.failStop = serviceType
+		assert.Equal(t, http.StatusCreated, api.start("scraping"))
+		assert.Equal(t, http.StatusInternalServerError, api.stop("scraping"), "%s could not be stopped", serviceType)
+		assert.Equal(t, "data_transfer,monitoring", api.saved())
 	}
 
-	assert.Equal(t, http.StatusAccepted, request(http.MethodDelete, "/services/dvpn", ""))
-	assert.Equal(t, "scraping,data_transfer,monitoring", saved())
-	assert.Equal(t, http.StatusInternalServerError, request(http.MethodDelete, "/services/monitoring", ""))
-	assert.Equal(t, "scraping,data_transfer,monitoring", saved())
+	assert.NoError(t, os.Remove(api.path))
+	assert.Equal(t, http.StatusInternalServerError, api.stop("monitoring"))
+	assert.NoFileExists(t, api.path, "a refused stop must not save anything")
 
-	assert.Equal(t, http.StatusCreated, request(http.MethodPost, "/services", `{"provider_id":"node1","type":"wireguard"}`))
-	assert.Equal(t, "scraping,data_transfer,monitoring,wireguard", saved())
+	assert.NoError(t, os.Mkdir(api.path, 0700))
+	assert.Equal(t, http.StatusCreated, api.start("noop"), "a start must succeed although it cannot be saved")
+}
 
-	manager.stopErr = errors.New("cannot close a channel")
-	assert.Equal(t, http.StatusInternalServerError, request(http.MethodDelete, "/services/wireguard", ""))
-	assert.Equal(t, "scraping,data_transfer,monitoring", saved())
+func Test_ServiceSelection_StartsFromTheRunningServicesAfterAReset(t *testing.T) {
+	api := newSelectionAPI(t, "data_transfer,noop")
+	for _, serviceType := range []string{"dvpn", "monitoring", "scraping"} {
+		assert.Equal(t, http.StatusCreated, api.start(serviceType, notSaved))
+	}
+	_, err := api.manager.Start(identity.FromAddress("node2"), "monitoring", nil, nil)
+	assert.NoError(t, err)
+	assert.Len(t, api.manager.running, 5, "scraping should have started its QUIC companion")
 
-	manager.stopErr = nil
-	assert.Equal(t, http.StatusCreated, request(http.MethodPost, "/services", `{"provider_id":"node1","type":"scraping"}`))
-	assert.Equal(t, "data_transfer,monitoring,scraping", saved())
-	assert.Equal(t, http.StatusAccepted, request(http.MethodDelete, "/services/scraping", ""))
-	assert.Equal(t, "data_transfer,monitoring", saved())
-	assert.Equal(t, []string{"monitoring"}, manager.running)
+	assert.Equal(t, http.StatusOK, api.request(http.MethodPost, "/config/user", `{"data":{"active-services":null}}`))
+	assert.Equal(t, http.StatusInternalServerError, api.stop("monitoring"))
+	assert.NotContains(t, config.Current.GetUserConfig(), config.FlagActiveServices.Name)
+	assert.Equal(t, http.StatusCreated, api.start("wireguard"))
+	assert.ElementsMatch(t, []string{"dvpn", "monitoring", "scraping", "wireguard"}, strings.Split(api.saved(), ","))
+
+	assert.Equal(t, http.StatusOK, api.request(http.MethodPost, "/config/user", `{"data":{"active-services":["dvpn"]}}`))
+	assert.Equal(t, http.StatusAccepted, api.stop("dvpn"))
+	assert.ElementsMatch(t, []string{"monitoring", "scraping", "wireguard"}, strings.Split(api.saved(), ","))
+
+	// An empty list is not a missing one.
+	assert.Equal(t, http.StatusOK, api.request(http.MethodPost, "/config/user", `{"data":{"active-services":""}}`))
+	assert.Equal(t, http.StatusCreated, api.start("noop"))
+	assert.Equal(t, "noop", api.saved())
+}
+
+func Test_ServiceSelection_OverlappingRequests(t *testing.T) {
+	t.Run("stopped before the start is saved", func(t *testing.T) {
+		api := newSelectionAPI(t, "wireguard,monitoring")
+		api.prices.wait = func() error {
+			assert.Equal(t, http.StatusAccepted, api.stop("wireguard"))
+			// Another instance runs now, but not the one that is about to be saved.
+			assert.Equal(t, http.StatusCreated, api.start("wireguard", notSaved))
+			return nil
+		}
+		assert.Equal(t, http.StatusCreated, api.start("wireguard"))
+		assert.Equal(t, "monitoring", api.saved())
+	})
+
+	t.Run("started again before the stop is saved", func(t *testing.T) {
+		api := newSelectionAPI(t, "wireguard,monitoring")
+		assert.Equal(t, http.StatusCreated, api.start("wireguard", notSaved))
+		api.manager.afterStop = func() { assert.Equal(t, http.StatusCreated, api.start("wireguard")) }
+		assert.Equal(t, http.StatusAccepted, api.stop("wireguard"))
+		assert.Equal(t, "wireguard,monitoring", api.saved())
+	})
+
+	t.Run("stopped while the start is being saved", func(t *testing.T) {
+		api := newSelectionAPI(t, "monitoring")
+		var stop sync.WaitGroup
+		api.prices.wait = func() error {
+			api.manager.afterLookup = func() {
+				stop.Go(func() { assert.Equal(t, http.StatusAccepted, api.stop("wireguard")) })
+				time.Sleep(50 * time.Millisecond) // The stop has to wait until the start is saved.
+			}
+			return nil
+		}
+		assert.Equal(t, http.StatusCreated, api.start("wireguard"))
+		stop.Wait()
+		assert.Equal(t, "monitoring", api.saved())
+	})
+
+	t.Run("started again while the stop is being saved", func(t *testing.T) {
+		api := newSelectionAPI(t, "wireguard,monitoring")
+		assert.Equal(t, http.StatusCreated, api.start("wireguard", notSaved))
+		var start sync.WaitGroup
+		api.manager.afterStop = func() {
+			api.manager.afterList = func() {
+				start.Go(func() { assert.Equal(t, http.StatusCreated, api.start("wireguard")) })
+				time.Sleep(50 * time.Millisecond) // The start has to wait until the stop is saved.
+			}
+		}
+		assert.Equal(t, http.StatusAccepted, api.stop("wireguard"))
+		start.Wait()
+		assert.Equal(t, "monitoring,wireguard", api.saved())
+	})
+
+	t.Run("scraping started again while its stop is being saved", func(t *testing.T) {
+		api := newSelectionAPI(t, "scraping,monitoring")
+		assert.Equal(t, http.StatusCreated, api.start("scraping", notSaved))
+		var start sync.WaitGroup
+		api.duringSave = func() {
+			start.Go(func() { assert.Equal(t, http.StatusCreated, api.start("scraping")) })
+			time.Sleep(50 * time.Millisecond) // Enough to start scraping and its QUIC companion.
+		}
+		assert.Equal(t, http.StatusAccepted, api.stop("scraping"))
+		start.Wait()
+		assert.Len(t, api.manager.running, 2, "the new QUIC companion should run as well")
+		assert.Equal(t, "monitoring,scraping", api.saved())
+	})
+
+	t.Run("started at the same time", func(t *testing.T) {
+		api := newSelectionAPI(t, "")
+		serviceTypes := []string{"data_transfer", "dvpn", "monitoring", "noop", "openvpn", "scraping", "wireguard"}
+		var requests sync.WaitGroup
+		for _, serviceType := range serviceTypes {
+			requests.Go(func() { assert.Equal(t, http.StatusCreated, api.start(serviceType)) })
+		}
+		requests.Wait()
+		assert.ElementsMatch(t, serviceTypes, strings.Split(api.saved(), ","))
+	})
 }
 
 func Test_ServiceStart_InvalidType(t *testing.T) {
