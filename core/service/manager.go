@@ -63,6 +63,12 @@ type Service interface {
 	ConfigProvider
 }
 
+// Preparer is a service with startup steps that can fail. Start takes them before it announces the service, so that
+// the caller gets the error.
+type Preparer interface {
+	Prepare(instance *Instance) error
+}
+
 // DiscoveryFactory initiates instance which is able announce service discoverability
 type DiscoveryFactory func() Discovery
 
@@ -185,6 +191,12 @@ func (manager *Manager) Start(providerID identity.Identity, serviceType string, 
 		location:       manager.location,
 	}
 
+	if preparer, ok := service.(Preparer); ok {
+		if err := preparer.Prepare(instance); err != nil {
+			return id, err
+		}
+	}
+
 	discovery.Start(providerID, instance.proposalWithCurrentLocation)
 
 	channelHandlers := func(ch p2p.Channel) {
@@ -204,6 +216,10 @@ func (manager *Manager) Start(providerID identity.Identity, serviceType string, 
 	}
 	stopP2PListener, err := manager.p2pListener.Listen(providerID, serviceType, channelHandlers)
 	if err != nil {
+		discovery.Stop()
+		if stopErr := service.Stop(); stopErr != nil {
+			log.Error().Err(stopErr).Msg("Service stop failed")
+		}
 		return id, fmt.Errorf("could not subscribe to p2p channels: %w", err)
 	}
 

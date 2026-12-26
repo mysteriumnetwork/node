@@ -71,6 +71,32 @@ func TestManager_StartRemovesServiceFromPoolIfServiceCrashes(t *testing.T) {
 	assert.Len(t, manager.servicePool.List(), 0)
 }
 
+func TestManager_StartDoesNotAnnounceServiceThatCannotBePrepared(t *testing.T) {
+	portTaken := errors.New("port is taken")
+	service := &preparedService{prepareErr: portTaken}
+	discovery := &countingDiscovery{}
+	manager := preparedServiceManager(service, discovery, &mockP2PListener{})
+
+	_, err := manager.Start(identity.FromAddress(proposalMock.ProviderID), serviceType, nil, struct{}{})
+	assert.ErrorIs(t, err, portTaken)
+	assert.Empty(t, manager.List(false))
+	assert.Zero(t, discovery.starts)
+}
+
+func TestManager_StartStopsPreparedServiceIfListenFails(t *testing.T) {
+	noBroker := errors.New("no broker")
+	service := &preparedService{}
+	discovery := &countingDiscovery{}
+	manager := preparedServiceManager(service, discovery, &failingP2PListener{err: noBroker})
+
+	_, err := manager.Start(identity.FromAddress(proposalMock.ProviderID), serviceType, nil, struct{}{})
+	assert.ErrorIs(t, err, noBroker)
+	assert.Empty(t, manager.List(false))
+	assert.Equal(t, 1, service.stops)
+	assert.Equal(t, 1, discovery.starts)
+	assert.Equal(t, 1, discovery.stops)
+}
+
 func TestManager_StartDoesNotCrashIfStoppedByUser(t *testing.T) {
 	registry := NewRegistry()
 	mockCopy := *serviceMock
@@ -196,6 +222,48 @@ func TestManager_StopSendsEvent_SucceedsAndPublishesEvent(t *testing.T) {
 		}
 	}
 	assert.True(t, matchFound)
+}
+
+type preparedService struct {
+	serviceFake
+	prepareErr error
+	stops      int
+}
+
+func (s *preparedService) Prepare(*Instance) error { return s.prepareErr }
+func (s *preparedService) Stop() error             { s.stops++; return nil }
+
+type countingDiscovery struct {
+	mockDiscovery
+	starts, stops int
+}
+
+func (d *countingDiscovery) Start(identity.Identity, func() market.ServiceProposal) { d.starts++ }
+func (d *countingDiscovery) Stop()                                                  { d.stops++ }
+
+func preparedServiceManager(service Service, discovery Discovery, listener p2p.Listener) *Manager {
+	registry := NewRegistry()
+	registry.Register(serviceType, func(options Options) (Service, error) {
+		return service, nil
+	})
+	return NewManager(
+		registry,
+		MockDiscoveryFactoryFunc(discovery),
+		mocks.NewEventBus(),
+		mockPolicyOracle,
+		mockPolicyProvider,
+		listener, nil, nil,
+		mockLocationResolver{},
+	)
+}
+
+type failingP2PListener struct {
+	mockP2PListener
+	err error
+}
+
+func (l *failingP2PListener) Listen(identity.Identity, string, func(ch p2p.Channel)) (func(), error) {
+	return func() {}, l.err
 }
 
 type mockP2PListener struct {

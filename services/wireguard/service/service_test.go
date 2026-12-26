@@ -110,6 +110,26 @@ func Test_Manager_Stop_AfterDNSFailure(t *testing.T) {
 	require.NoError(t, manager.Stop())
 }
 
+func Test_Manager_Prepare(t *testing.T) {
+	otherProgram, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	manager := newManagerStub(pubIP, outIP, country)
+	manager.dnsProxy = dns.NewProxy("127.0.0.1", otherProgram.LocalAddr().(*net.UDPAddr).Port, nil)
+	require.ErrorContains(t, manager.Prepare(&service.Instance{}), otherProgram.LocalAddr().String())
+
+	require.NoError(t, otherProgram.Close())
+	require.NoError(t, manager.Prepare(&service.Instance{}))
+	_, err = net.ListenPacket("udp4", otherProgram.LocalAddr().String())
+	require.Error(t, err, "the proxy should use the port")
+	require.NoError(t, manager.Prepare(&service.Instance{}))
+	served := make(chan error, 1)
+	go func() { served <- manager.Serve(&service.Instance{}) }()
+	require.NoError(t, manager.Stop())
+	require.NoError(t, <-served)
+	// Fails if the proxy was started more than once.
+	require.Error(t, manager.dnsProxy.Stop())
+}
+
 func Test_Manager_Stop_BeforeServe(t *testing.T) {
 	manager := newManagerStub(pubIP, outIP, country)
 	require.NoError(t, manager.Stop())
