@@ -55,6 +55,7 @@ type netTun struct {
 	dispatcher     stack.NetworkDispatcher
 	events         chan tun.Event
 	incomingPacket chan *buffer.View
+	closed         chan struct{}
 	mtu            int
 	dnsPort        int
 	localAddresses []netip.Addr
@@ -82,6 +83,7 @@ func CreateNetTUN(localAddresses []netip.Addr, dnsPort, mtu int) (tun.Device, *N
 		stack:             stack.New(opts),
 		events:            make(chan tun.Event, 10),
 		incomingPacket:    make(chan *buffer.View),
+		closed:            make(chan struct{}),
 		mtu:               mtu,
 		dnsPort:           dnsPort,
 		localAddresses:    localAddresses,
@@ -142,8 +144,10 @@ func (tun *netTun) BatchSize() int {
 }
 
 func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
-	view, ok := <-tun.incomingPacket
-	if !ok {
+	var view *buffer.View
+	select {
+	case view = <-tun.incomingPacket:
+	case <-tun.closed:
 		return 0, os.ErrClosed
 	}
 
@@ -184,7 +188,10 @@ func (tun *netTun) WriteNotify() {
 	view := pkt.ToView()
 	pkt.DecRef()
 
-	tun.incomingPacket <- view
+	select {
+	case tun.incomingPacket <- view:
+	case <-tun.closed:
+	}
 }
 
 func (tun *netTun) Flush() error {
@@ -192,6 +199,8 @@ func (tun *netTun) Flush() error {
 }
 
 func (tun *netTun) Close() error {
+	// The stack can still be sending, so incomingPacket itself is never closed.
+	close(tun.closed)
 	tun.stack.RemoveNIC(1)
 	tun.stack.Close()
 
@@ -200,9 +209,6 @@ func (tun *netTun) Close() error {
 	}
 
 	tun.ep.Close()
-	if tun.incomingPacket != nil {
-		close(tun.incomingPacket)
-	}
 	return nil
 }
 
