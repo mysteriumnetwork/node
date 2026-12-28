@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/keystore"
@@ -101,6 +102,9 @@ type UIServer interface {
 // Dependencies is DI container for top level components which is reused in several places
 type Dependencies struct {
 	Node *Node
+
+	shutdownOnce sync.Once
+	shutdownErr  error
 
 	HTTPTransport *http.Transport
 	HTTPClient    *requests.HTTPClient
@@ -413,8 +417,14 @@ func (di *Dependencies) registerNoopConnection() {
 	di.ConnectionRegistry.Register(service_noop.ServiceType, service_noop.NewConnection)
 }
 
-// Shutdown stops container
-func (di *Dependencies) Shutdown() (err error) {
+// Shutdown stops container. A stop request calls it, and the command calls it again before
+// the process exits: the cleanup runs once, and every call returns after it finished.
+func (di *Dependencies) Shutdown() error {
+	di.shutdownOnce.Do(func() { di.shutdownErr = di.shutdown() })
+	return di.shutdownErr
+}
+
+func (di *Dependencies) shutdown() (err error) {
 	var errs []error
 	defer func() {
 		for i := range errs {
