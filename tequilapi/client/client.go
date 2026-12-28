@@ -592,7 +592,7 @@ func (client *Client) ServiceStart(request contract.ServiceStartRequest) (contra
 	return client.serviceStart("services", request)
 }
 
-// ServiceRestore starts a configured service without persisting a partial list of running services.
+// ServiceRestore starts a configured service without changing the saved selection.
 func (client *Client) ServiceRestore(request contract.ServiceStartRequest) (contract.ServiceInfoDTO, error) {
 	return client.serviceStart("services?ignore_user_config=true", request)
 }
