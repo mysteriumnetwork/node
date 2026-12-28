@@ -18,6 +18,7 @@
 package tequilapi
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"strings"
@@ -50,11 +51,15 @@ type APIServer interface {
 	Address() (string, error)
 }
 
+// stopTimeout limits how long Stop waits for requests in progress. Event streams never
+// finish on their own, so they always take the whole time.
+const stopTimeout = time.Second
+
 type apiServer struct {
 	errorChannel chan error
 	listener     net.Listener
 
-	gin *gin.Engine
+	http *http.Server
 }
 
 type jwtAuthenticator interface {
@@ -95,7 +100,7 @@ func NewServer(
 		errorChannel: make(chan error, 1),
 		listener:     listener,
 
-		gin: g,
+		http: &http.Server{Handler: g},
 	}
 
 	return &server, nil
@@ -109,8 +114,16 @@ func modeFromOptions(options node.Options) string {
 	return gin.ReleaseMode
 }
 
-// Stop method stops underlying http server
+// Stop method stops underlying http server. No request is answered after it returns,
+// also not on connections that clients keep open.
 func (server *apiServer) Stop() {
+	ctx, cancel := context.WithTimeout(context.Background(), stopTimeout)
+	defer cancel()
+	if err := server.http.Shutdown(ctx); err != nil {
+		log.Warn().Err(err).Msg("API requests still in progress, closing their connections")
+		server.http.Close()
+	}
+	// The http server doesn't know the listener if it was never started.
 	server.listener.Close()
 }
 
@@ -136,7 +149,7 @@ func (server *apiServer) StartServing() {
 }
 
 func (server *apiServer) serve() {
-	server.errorChannel <- http.Serve(server.listener, server.gin)
+	server.errorChannel <- server.http.Serve(server.listener)
 }
 
 func extractBoundAddress(listener net.Listener) (string, error) {

@@ -18,6 +18,8 @@
 package cmd
 
 import (
+	"sync"
+
 	"github.com/rs/zerolog/log"
 
 	"github.com/mysteriumnetwork/node/core/connection"
@@ -59,6 +61,8 @@ type Node struct {
 	publisher         Publisher
 	uiServer          UIServer
 	sleepNotifier     SleepNotifier
+
+	killing sync.Mutex // held while Kill runs
 }
 
 // Start starts Mysterium node (Tequilapi service, fetches location)
@@ -75,11 +79,24 @@ func (node *Node) Start() error {
 // Wait blocks until Mysterium node is stopped
 func (node *Node) Wait() error {
 	defer node.publisher.Publish(event.AppTopicNode, event.Payload{Status: event.StatusStopped})
-	return node.httpAPIServer.Wait()
+	err := node.httpAPIServer.Wait()
+
+	// Kill stops the API first. The process exits when Wait returns, so let Kill finish.
+	node.killing.Lock()
+	defer node.killing.Unlock()
+	return err
 }
 
 // Kill stops Mysterium node
 func (node *Node) Kill() error {
+	node.killing.Lock()
+	defer node.killing.Unlock()
+
+	// The API goes first. Otherwise it reports the sessions closed below as not connected,
+	// and its clients can't tell that from sessions that the provider dropped.
+	node.httpAPIServer.Stop()
+	log.Info().Msg("API stopped")
+
 	err := node.connectionManager.Disconnect(-1)
 	if err != nil {
 		switch err {
@@ -91,9 +108,6 @@ func (node *Node) Kill() error {
 	} else {
 		log.Info().Msg("Connection closed")
 	}
-
-	node.httpAPIServer.Stop()
-	log.Info().Msg("API stopped")
 
 	node.uiServer.Stop()
 	log.Info().Msg("Web UI server stopped")
