@@ -22,8 +22,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/mysteriumnetwork/go-rest/apierror"
@@ -44,9 +46,27 @@ type httpRequestInterface interface {
 	Do(req *http.Request) (*http.Response, error)
 }
 
+// sharedHTTPClient is used by every Tequilapi client in the process, so that they
+// reuse the same few connections to the node instead of opening one per request.
+//
+// Its dialer sets no source address on purpose. Binding one, even 0.0.0.0, needs a
+// local port that no other connection on the host uses, so requests start failing with
+// "bind: address already in use" when the host is busy. Without it, the kernel can
+// share a port between connections to different destinations.
+var sharedHTTPClient = sync.OnceValue(func() *requests.HTTPClient {
+	dialer := &net.Dialer{
+		Timeout:   60 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	transport := requests.NewTransport(dialer.DialContext)
+	transport.DisableKeepAlives = false
+	transport.MaxIdleConnsPerHost = transport.MaxIdleConns
+	return requests.NewHTTPClientWithTransport(transport, 100*time.Second)
+})
+
 func newHTTPClient(baseURL string, ua string) *httpClient {
 	return &httpClient{
-		http:    requests.NewHTTPClient("0.0.0.0", 100*time.Second),
+		http:    sharedHTTPClient(),
 		baseURL: baseURL,
 		ua:      ua,
 	}
