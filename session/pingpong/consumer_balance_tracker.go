@@ -166,7 +166,7 @@ func (cbt *ConsumerBalanceTracker) Subscribe(bus eventbus.Subscriber) error {
 	if err != nil {
 		return err
 	}
-	err = bus.SubscribeAsync(string(nodevent.StatusStopped), cbt.handleStopEvent)
+	err = bus.SubscribeAsync(nodevent.AppTopicNode, cbt.handleNodeEvent)
 	if err != nil {
 		return err
 	}
@@ -650,16 +650,21 @@ func (cbt *ConsumerBalanceTracker) recoverGrandTotalPromised(chainID int64, id i
 		}
 	}()
 
+	failures := 0
 	load := func() error {
 		hermes, err := cbt.addressProvider.GetActiveHermes(chainID)
 		if err != nil {
 			return fmt.Errorf("could not get active hermes address: %w", err)
 		}
 
+		if failures == 0 {
+			// Ask Hermes even if the total is known. A balance update can load it before
+			// the unlock, and the identity may have promised more on another node since.
+			return cbt.requestGrandTotal(ctx, chainID, id, hermes)
+		}
 		return cbt.loadGrandTotal(ctx, chainID, id, hermes)
 	}
 
-	failures := 0
 	onFailure := func(err error, next time.Duration) {
 		failures++
 		level := zerolog.DebugLevel
@@ -714,14 +719,19 @@ func (cbt *ConsumerBalanceTracker) grandTotalPromised(chainID int64, id identity
 	return cbt.consumerGrandTotalsStorage.Get(chainID, id, hermes)
 }
 
-// loadGrandTotal makes one attempt to load the grand total, unless it is known. Callers that
-// ask for the same identity at the same time share the attempt. It goes on if ctx ends first.
+// loadGrandTotal makes one attempt to load the grand total, unless it is known.
 func (cbt *ConsumerBalanceTracker) loadGrandTotal(ctx context.Context, chainID int64, id identity.Identity, hermesID common.Address) error {
 	_, err := cbt.consumerGrandTotalsStorage.Get(chainID, id, hermesID)
 	if !errors.Is(err, ErrNotFound) {
 		return err
 	}
 
+	return cbt.requestGrandTotal(ctx, chainID, id, hermesID)
+}
+
+// requestGrandTotal makes one attempt to load the grand total. Callers that ask for the same
+// identity at the same time share the attempt. It goes on if ctx ends first.
+func (cbt *ConsumerBalanceTracker) requestGrandTotal(ctx context.Context, chainID int64, id identity.Identity, hermesID common.Address) error {
 	key := fmt.Sprintf("%v_%v", newBalanceKey(chainID, id), hermesID.Hex())
 	attempt := cbt.grandTotalLoads.DoChan(key, func() (interface{}, error) {
 		return nil, cbt.fetchGrandTotal(chainID, id, hermesID)
@@ -782,6 +792,12 @@ func (cbt *ConsumerBalanceTracker) promisedAmount(data HermesUserInfo, chainID i
 	}
 
 	return promised, nil
+}
+
+func (cbt *ConsumerBalanceTracker) handleNodeEvent(ev nodevent.Payload) {
+	if ev.Status == nodevent.StatusStopped {
+		cbt.handleStopEvent()
+	}
 }
 
 func (cbt *ConsumerBalanceTracker) handleStopEvent() {

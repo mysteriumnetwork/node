@@ -34,6 +34,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/stretchr/testify/assert"
 
+	nodevent "github.com/mysteriumnetwork/node/core/node/event"
 	"github.com/mysteriumnetwork/node/eventbus"
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/requests"
@@ -177,14 +178,21 @@ func TestGrandTotal_HermesDownAtUnlock(t *testing.T) {
 
 func TestGrandTotal_StopsRetryingWhenNodeStops(t *testing.T) {
 	hermes := &fakeHermes{err: errHermesDown}
-	tracker, totals, _ := newGrandTotalTestTracker(t, hermes)
+	tracker, totals, bus := newGrandTotalTestTracker(t, hermes)
+	assert.NoError(t, tracker.Subscribe(bus))
 
 	done := make(chan error, 1)
 	go func() { done <- tracker.recoverGrandTotalPromised(1, testConsumer) }()
 	assert.Eventually(t, func() bool { return hermes.callCount() > 1 }, defaultWaitTime, time.Millisecond)
 
-	tracker.handleStopEvent()
+	bus.Publish(nodevent.AppTopicNode, nodevent.Payload{Status: nodevent.StatusStarted})
+	select {
+	case <-done:
+		assert.Fail(t, "stopped retrying although the node is running")
+	case <-time.After(50 * time.Millisecond):
+	}
 
+	bus.Publish(nodevent.AppTopicNode, nodevent.Payload{Status: nodevent.StatusStopped})
 	select {
 	case err := <-done:
 		assert.Error(t, err)
@@ -192,6 +200,30 @@ func TestGrandTotal_StopsRetryingWhenNodeStops(t *testing.T) {
 		assert.Fail(t, "still retrying after the node has stopped")
 	}
 	assertGrandTotalUnknown(t, totals)
+}
+
+func TestGrandTotal_UnlockRefreshesKnownTotal(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		known    int64
+		err      error
+		expected int64
+	}{
+		{name: "raises it if more was promised elsewhere", known: 200, expected: 300},
+		{name: "never lowers it", known: 400, expected: 400},
+		{name: "keeps it if Hermes is down", known: 200, err: errHermesDown, expected: 200},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			hermes := &fakeHermes{info: hermesAnswers[0].info, err: tt.err}
+			tracker, totals, _ := newGrandTotalTestTracker(t, hermes)
+			assert.NoError(t, totals.Store(1, testConsumer, testHermes, big.NewInt(tt.known)))
+
+			assert.NoError(t, tracker.recoverGrandTotalPromised(1, testConsumer))
+
+			assertGrandTotal(t, totals, tt.expected)
+			assert.Equal(t, 1, hermes.callCount(), "a known total needs no further attempts")
+		})
+	}
 }
 
 func TestGrandTotal_BackOffNeverGivesUp(t *testing.T) {
@@ -294,6 +326,15 @@ func TestGrandTotal_CallersShareOneRequest(t *testing.T) {
 }
 
 func TestGrandTotal_NoRequestBurstWhenManyIdentitiesUnlock(t *testing.T) {
+	t.Run("unknown to Hermes", func(t *testing.T) {
+		testManyIdentitiesUnlock(t, http.StatusBadRequest, `{"cause": "resource not found"}`)
+	})
+	t.Run("unknown to Hermes on this chain", func(t *testing.T) {
+		testManyIdentitiesUnlock(t, http.StatusOK, `{"2": {}}`)
+	})
+}
+
+func testManyIdentitiesUnlock(t *testing.T, status int, answer string) {
 	const identities = 300
 
 	var requestCount, inFlight, maxInFlight, answers atomic.Int64
@@ -313,8 +354,8 @@ func TestGrandTotal_NoRequestBurstWhenManyIdentitiesUnlock(t *testing.T) {
 			return
 		}
 		answers.Add(1)
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"cause": "resource not found"}`))
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(answer))
 	}))
 	defer server.Close()
 
@@ -341,7 +382,9 @@ func TestGrandTotal_NoRequestBurstWhenManyIdentitiesUnlock(t *testing.T) {
 		return true
 	}, 10*defaultWaitTime, 10*time.Millisecond)
 
-	assert.EqualValues(t, identities, answers.Load(), "one request per identity is enough")
+	// The balance updates that follow have to use the same answer.
+	assert.Never(t, func() bool { return answers.Load() > identities }, 300*time.Millisecond, 10*time.Millisecond, "one request per identity is enough")
+	assert.EqualValues(t, identities, answers.Load())
 	assert.LessOrEqual(t, maxInFlight.Load(), int64(maxGrandTotalLoads))
 }
 
@@ -358,14 +401,21 @@ func (b *gatedBackOff) NextBackOff() time.Duration {
 }
 
 func TestIsUnknownToHermes(t *testing.T) {
+	answer := mockConsumerDataResponse
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(mockConsumerDataResponse))
+		_, _ = w.Write([]byte(answer))
 	}))
 	defer server.Close()
 	caller := NewHermesCaller(requests.NewHTTPClient("0.0.0.0", time.Second), server.URL)
 
 	_, err := caller.GetConsumerData(defaultChainID+1, "0x74CbcbBfEd45D7836D270068116440521033EDc7", -1)
 	assert.True(t, isUnknownToHermes(err), "Hermes answered without this chain: %v", err)
+
+	for _, answer = range []string{"null", "{}"} {
+		_, err = caller.GetConsumerData(defaultChainID, "0x74CbcbBfEd45D7836D270068116440521033EDc7", -1)
+		assert.Error(t, err)
+		assert.False(t, isUnknownToHermes(err), "%s tells nothing about the consumer: %v", answer, err)
+	}
 
 	assert.False(t, isUnknownToHermes(nil))
 	assert.False(t, isUnknownToHermes(errHermesDown))

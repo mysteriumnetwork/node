@@ -332,9 +332,16 @@ func (ac *HermesCaller) GetConsumerData(chainID int64, id string, cacheTime time
 		return HermesUserInfo{}, fmt.Errorf("could not request consumer data from hermes: %w", err)
 	}
 
+	if len(resp) == 0 {
+		// Hermes answers with an error if it does not know the consumer, never with an empty list.
+		return HermesUserInfo{}, errors.New("hermes returned no consumer data")
+	}
+
 	data, ok := resp[chainID]
 	if !ok {
-		return HermesUserInfo{}, fmt.Errorf("%w: %d", errHermesNoChainData, chainID)
+		err := fmt.Errorf("%w: %d", errHermesNoChainData, chainID)
+		ac.setCacheData(chainID, id, nil, err)
+		return HermesUserInfo{}, err
 	}
 
 	err = data.LatestPromise.isValid(id)
