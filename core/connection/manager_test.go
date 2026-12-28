@@ -889,7 +889,7 @@ type mockValidator struct {
 	errorToReturn error
 }
 
-func (mv *mockValidator) Validate(chainID int64, consumerID identity.Identity, price market.Price) error {
+func (mv *mockValidator) Validate(chainID int64, consumerID identity.Identity, hermesID common.Address, price market.Price) error {
 	return mv.errorToReturn
 }
 

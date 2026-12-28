@@ -112,32 +112,22 @@ func (cts *ConsumerTotalsStorage) Get(chainID int64, id identity.Identity, herme
 	return res, nil
 }
 
-// Add adds the given amount as promised for the given channel.
+// Add adds the given amount as promised for the given channel. The total has to be stored
+// first: adding to an unknown total would lose what was promised before.
 func (cts *ConsumerTotalsStorage) Add(chainID int64, id identity.Identity, hermesID common.Address, amount *big.Int) error {
 	cts.createLock.Lock()
 	defer cts.createLock.Unlock()
 
-	key := cts.makeKey(chainID, id, hermesID)
-	_, ok := cts.data[key]
+	element, ok := cts.data[cts.makeKey(chainID, id, hermesID)]
 	if !ok {
-		_, ok := cts.data[key]
-		if !ok {
-			cts.data[key] = &ConsumerTotalElement{
-				amount: nil,
-			}
-		}
-	}
-	element, ok := cts.data[key]
-	if !ok {
-		return fmt.Errorf("key was not created properly")
+		return ErrNotFound
 	}
 	element.lock.Lock()
 	defer element.lock.Unlock()
-	oldAmount := element.amount
-	if oldAmount == nil {
-		oldAmount = big.NewInt(0)
+	if element.amount == nil {
+		return ErrNotFound
 	}
-	newAmount := new(big.Int).Add(oldAmount, amount)
+	newAmount := new(big.Int).Add(element.amount, amount)
 	element.amount = newAmount
 
 	go cts.bus.Publish(event.AppTopicGrandTotalChanged, event.AppEventGrandTotalChanged{

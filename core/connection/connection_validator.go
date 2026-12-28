@@ -18,7 +18,10 @@
 package connection
 
 import (
+	"fmt"
 	"math/big"
+
+	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/market"
@@ -28,6 +31,7 @@ type consumerBalanceGetter interface {
 	NeedsForceSync(chainID int64, id identity.Identity) bool
 	GetBalance(chainID int64, id identity.Identity) *big.Int
 	ForceBalanceUpdate(chainID int64, id identity.Identity) *big.Int
+	EnsureGrandTotal(chainID int64, id identity.Identity, hermesID common.Address) error
 }
 
 type unlockChecker interface {
@@ -79,9 +83,14 @@ func (v *Validator) isUnlocked(consumerID identity.Identity) bool {
 }
 
 // Validate checks whether the pre-connection conditions are fulfilled.
-func (v *Validator) Validate(chainID int64, consumerID identity.Identity, price market.Price) error {
+func (v *Validator) Validate(chainID int64, consumerID identity.Identity, hermesID common.Address, price market.Price) error {
 	if !v.isUnlocked(consumerID) {
 		return ErrUnlockRequired
+	}
+
+	// The balance depends on the promised amount, so this check has to come first.
+	if err := v.consumerBalanceGetter.EnsureGrandTotal(chainID, consumerID, hermesID); err != nil {
+		return fmt.Errorf("%w: %w", ErrPromisedAmountUnknown, err)
 	}
 
 	if !v.validateBalance(chainID, consumerID, price) {

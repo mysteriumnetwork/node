@@ -19,6 +19,7 @@ package endpoints
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -206,13 +207,17 @@ func (ce *ConnectionEndpoint) Create(c *gin.Context) {
 
 	err = ce.manager.Connect(consumerID, common.HexToAddress(cr.HermesID), proposalLookup, getConnectOptions(cr))
 	if err != nil {
-		switch err {
-		case connection.ErrAlreadyExists:
+		switch {
+		case errors.Is(err, connection.ErrAlreadyExists):
 			ce.publisher.Publish(quality.AppTopicConnectionEvents, cr.Event(quality.StageConnectionAlreadyExists, err.Error()))
 			c.Error(apierror.Unprocessable("Connection already exists", contract.ErrCodeConnectionAlreadyExists))
-		case connection.ErrConnectionCancelled:
+		case errors.Is(err, connection.ErrConnectionCancelled):
 			ce.publisher.Publish(quality.AppTopicConnectionEvents, cr.Event(quality.StageConnectionCanceled, err.Error()))
 			c.Error(apierror.Unprocessable("Connection cancelled", contract.ErrCodeConnectionCancelled))
+		case errors.Is(err, connection.ErrPromisedAmountUnknown):
+			ce.publisher.Publish(quality.AppTopicConnectionEvents, cr.Event(quality.StageConnectionUnknownError, err.Error()))
+			log.Error().Err(err).Msg("Failed to connect")
+			c.Error(apierror.Unprocessable("Failed to connect: "+err.Error(), contract.ErrCodeConnectionPromisedAmountUnknown))
 		default:
 			ce.publisher.Publish(quality.AppTopicConnectionEvents, cr.Event(quality.StageConnectionUnknownError, err.Error()))
 			log.Error().Err(err).Msg("Failed to connect")

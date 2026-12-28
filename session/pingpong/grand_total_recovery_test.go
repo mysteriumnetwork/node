@@ -1,0 +1,374 @@
+/*
+ * Copyright (C) 2026 The "MysteriumNetwork/node" Authors.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+package pingpong
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cenkalti/backoff/v4"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/stretchr/testify/assert"
+
+	"github.com/mysteriumnetwork/node/eventbus"
+	"github.com/mysteriumnetwork/node/identity"
+	"github.com/mysteriumnetwork/node/requests"
+	"github.com/mysteriumnetwork/payments/client"
+)
+
+var (
+	testConsumer = identity.FromAddress("0x000000001")
+	testHermes   = common.Address{}
+
+	// A gateway in front of an unavailable Hermes answers with a page that is not JSON.
+	errHermesDown = fmt.Errorf("could not unmarshal error body: %w", &json.SyntaxError{})
+)
+
+// fakeHermes answers with err or, if that is nil, with info.
+type fakeHermes struct {
+	lock  sync.Mutex
+	info  HermesUserInfo
+	err   error
+	block chan struct{}
+	calls int
+}
+
+func (h *fakeHermes) GetConsumerData(int64, string, time.Duration) (HermesUserInfo, error) {
+	h.lock.Lock()
+	h.calls++
+	info, err, block := h.info, h.err, h.block
+	h.lock.Unlock()
+
+	if block != nil {
+		<-block
+	}
+	return info, err
+}
+
+func (h *fakeHermes) answer(info HermesUserInfo, err error) {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+	h.info, h.err = info, err
+}
+
+func (h *fakeHermes) callCount() int {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+	return h.calls
+}
+
+func newGrandTotalTestTracker(t *testing.T, hermes consumerInfoGetter) (*ConsumerBalanceTracker, *ConsumerTotalsStorage, eventbus.EventBus) {
+	bus := eventbus.New()
+	totals := NewConsumerTotalsStorage(bus)
+	chain := &mockConsumerBalanceChecker{
+		channelToReturn: client.ConsumerChannel{
+			Balance: big.NewInt(1000),
+			Settled: big.NewInt(0),
+		},
+	}
+
+	tracker := NewConsumerBalanceTracker(bus, chain, totals, hermes, &mockTransactor{}, &mockRegistrationStatusProvider{}, &mockAddressProvider{}, &mockBlockchainInfoProvider{}, defaultCfg)
+	tracker.newGrandTotalBackOff = func() backoff.BackOff {
+		return backoff.NewConstantBackOff(5 * time.Millisecond)
+	}
+	t.Cleanup(tracker.handleStopEvent)
+
+	return tracker, totals, bus
+}
+
+func assertGrandTotalUnknown(t *testing.T, totals *ConsumerTotalsStorage) {
+	t.Helper()
+	_, err := totals.Get(1, testConsumer, testHermes)
+	assert.ErrorIs(t, err, ErrNotFound)
+}
+
+func assertGrandTotal(t *testing.T, totals *ConsumerTotalsStorage, expected int64) {
+	t.Helper()
+	total, err := totals.Get(1, testConsumer, testHermes)
+	assert.NoError(t, err)
+	assert.Equal(t, big.NewInt(expected).String(), total.String())
+}
+
+var hermesAnswers = []struct {
+	name            string
+	info            HermesUserInfo
+	err             error
+	expectedTotal   int64
+	expectedBalance int64
+}{
+	{
+		name:            "on-chain identity",
+		info:            HermesUserInfo{Settled: big.NewInt(0), LatestPromise: LatestPromise{Amount: big.NewInt(300)}},
+		expectedTotal:   300,
+		expectedBalance: 700,
+	},
+	{
+		name:            "off-chain identity",
+		info:            HermesUserInfo{IsOffchain: true, Balance: big.NewInt(500), Settled: big.NewInt(300), LatestPromise: LatestPromise{Amount: big.NewInt(300)}},
+		expectedTotal:   300,
+		expectedBalance: 500,
+	},
+	{
+		name:            "no promise yet, unknown to Hermes",
+		err:             fmt.Errorf("could not request consumer data from hermes: %w", ErrHermesNotFound),
+		expectedTotal:   0,
+		expectedBalance: 1000,
+	},
+	{
+		name:            "no promise yet, unknown to Hermes on this chain",
+		err:             fmt.Errorf("%w: 1", errHermesNoChainData),
+		expectedTotal:   0,
+		expectedBalance: 1000,
+	},
+	{
+		name:            "no promise yet, known to Hermes",
+		info:            HermesUserInfo{Settled: big.NewInt(0)},
+		expectedTotal:   0,
+		expectedBalance: 1000,
+	},
+}
+
+func TestGrandTotal_HermesDownAtUnlock(t *testing.T) {
+	for _, tt := range hermesAnswers {
+		t.Run(tt.name, func(t *testing.T) {
+			hermes := &fakeHermes{err: errHermesDown}
+			tracker, totals, bus := newGrandTotalTestTracker(t, hermes)
+			assert.NoError(t, tracker.Subscribe(bus))
+
+			bus.Publish(identity.AppTopicIdentityUnlock, identity.AppEventIdentityUnlock{ChainID: 1, ID: testConsumer})
+
+			assert.Eventually(t, func() bool { return hermes.callCount() > 5 }, defaultWaitTime, time.Millisecond)
+			assertGrandTotalUnknown(t, totals)
+
+			hermes.answer(tt.info, tt.err)
+
+			assert.Eventually(t, func() bool {
+				_, err := totals.Get(1, testConsumer, testHermes)
+				return err == nil && tracker.GetBalance(1, testConsumer).Int64() == tt.expectedBalance
+			}, defaultWaitTime, time.Millisecond)
+			assertGrandTotal(t, totals, tt.expectedTotal)
+		})
+	}
+}
+
+func TestGrandTotal_StopsRetryingWhenNodeStops(t *testing.T) {
+	hermes := &fakeHermes{err: errHermesDown}
+	tracker, totals, _ := newGrandTotalTestTracker(t, hermes)
+
+	done := make(chan error, 1)
+	go func() { done <- tracker.recoverGrandTotalPromised(1, testConsumer) }()
+	assert.Eventually(t, func() bool { return hermes.callCount() > 1 }, defaultWaitTime, time.Millisecond)
+
+	tracker.handleStopEvent()
+
+	select {
+	case err := <-done:
+		assert.Error(t, err)
+	case <-time.After(defaultWaitTime):
+		assert.Fail(t, "still retrying after the node has stopped")
+	}
+	assertGrandTotalUnknown(t, totals)
+}
+
+func TestGrandTotal_BackOffNeverGivesUp(t *testing.T) {
+	b := newGrandTotalBackOff().(*backoff.ExponentialBackOff)
+	b.Clock = nextDayClock{}
+	for i := 0; i < 1000; i++ {
+		pause := b.NextBackOff()
+		assert.Greater(t, pause, time.Duration(0))
+		assert.LessOrEqual(t, pause, 3*time.Minute)
+	}
+}
+
+type nextDayClock struct{}
+
+func (nextDayClock) Now() time.Time { return time.Now().Add(24 * time.Hour) }
+
+func TestGrandTotal_ForceBalanceUpdate(t *testing.T) {
+	for _, tt := range hermesAnswers {
+		t.Run(tt.name, func(t *testing.T) {
+			hermes := &fakeHermes{err: errHermesDown}
+			tracker, totals, _ := newGrandTotalTestTracker(t, hermes)
+
+			tracker.ForceBalanceUpdate(1, testConsumer)
+			assertGrandTotalUnknown(t, totals)
+
+			hermes.answer(tt.info, tt.err)
+
+			assert.Equal(t, tt.expectedBalance, tracker.ForceBalanceUpdate(1, testConsumer).Int64())
+			assertGrandTotal(t, totals, tt.expectedTotal)
+		})
+	}
+}
+
+func TestGrandTotal_ForceBalanceUpdateKeepsKnownTotal(t *testing.T) {
+	hermes := &fakeHermes{info: hermesAnswers[0].info}
+	tracker, totals, _ := newGrandTotalTestTracker(t, hermes)
+	assert.NoError(t, totals.Store(1, testConsumer, testHermes, big.NewInt(400)))
+
+	// Hermes can be behind: the latest promise may still be on its way.
+	assert.Equal(t, int64(600), tracker.ForceBalanceUpdate(1, testConsumer).Int64())
+	assertGrandTotal(t, totals, 400)
+}
+
+func TestEnsureGrandTotal(t *testing.T) {
+	for _, tt := range hermesAnswers {
+		t.Run(tt.name, func(t *testing.T) {
+			hermes := &fakeHermes{err: errHermesDown}
+			tracker, totals, _ := newGrandTotalTestTracker(t, hermes)
+
+			assert.ErrorIs(t, tracker.EnsureGrandTotal(1, testConsumer, testHermes), errHermesDown)
+			assertGrandTotalUnknown(t, totals)
+
+			hermes.answer(tt.info, tt.err)
+			assert.NoError(t, tracker.EnsureGrandTotal(1, testConsumer, testHermes))
+			assertGrandTotal(t, totals, tt.expectedTotal)
+
+			// Hermes is not needed once the total is known.
+			hermes.answer(HermesUserInfo{}, errHermesDown)
+			assert.NoError(t, tracker.EnsureGrandTotal(1, testConsumer, testHermes))
+			assertGrandTotal(t, totals, tt.expectedTotal)
+		})
+	}
+
+	t.Run("rejects a Hermes that is not active", func(t *testing.T) {
+		hermes := &fakeHermes{}
+		tracker, totals, _ := newGrandTotalTestTracker(t, hermes)
+		other := common.HexToAddress("0x2")
+
+		assert.ErrorContains(t, tracker.EnsureGrandTotal(1, testConsumer, other), "not the active one")
+		_, err := totals.Get(1, testConsumer, other)
+		assert.ErrorIs(t, err, ErrNotFound)
+		assert.Zero(t, hermes.callCount())
+	})
+}
+
+func TestGrandTotal_CallersShareOneRequest(t *testing.T) {
+	hermes := &fakeHermes{info: hermesAnswers[0].info, block: make(chan struct{})}
+	tracker, totals, _ := newGrandTotalTestTracker(t, hermes)
+
+	// A caller that stops waiting does not cancel the request.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	assert.ErrorIs(t, tracker.loadGrandTotal(ctx, 1, testConsumer, testHermes), context.DeadlineExceeded)
+	assertGrandTotalUnknown(t, totals)
+
+	var callers sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		callers.Add(1)
+		go func() {
+			defer callers.Done()
+			assert.NoError(t, tracker.EnsureGrandTotal(1, testConsumer, testHermes))
+		}()
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(hermes.block)
+	callers.Wait()
+
+	assertGrandTotal(t, totals, 300)
+	assert.Equal(t, 1, hermes.callCount())
+}
+
+func TestGrandTotal_NoRequestBurstWhenManyIdentitiesUnlock(t *testing.T) {
+	const identities = 300
+
+	var requestCount, inFlight, maxInFlight, answers atomic.Int64
+	var down atomic.Bool
+	down.Store(true)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		current := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for seen := maxInFlight.Load(); current > seen && !maxInFlight.CompareAndSwap(seen, current); seen = maxInFlight.Load() {
+		}
+
+		requestCount.Add(1)
+		time.Sleep(time.Millisecond)
+		if down.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("<html>"))
+			return
+		}
+		answers.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"cause": "resource not found"}`))
+	}))
+	defer server.Close()
+
+	tracker, totals, bus := newGrandTotalTestTracker(t, NewHermesCaller(requests.NewHTTPClient("0.0.0.0", 5*time.Second), server.URL))
+	// One retry per identity, which starts only after Hermes is back.
+	retry := make(chan struct{})
+	tracker.newGrandTotalBackOff = func() backoff.BackOff { return &gatedBackOff{gate: retry} }
+	assert.NoError(t, tracker.Subscribe(bus))
+
+	for i := 1; i <= identities; i++ {
+		bus.Publish(identity.AppTopicIdentityUnlock, identity.AppEventIdentityUnlock{ChainID: 1, ID: identity.FromAddress(fmt.Sprintf("0x%040x", i))})
+	}
+
+	assert.Eventually(t, func() bool { return requestCount.Load() == identities }, 10*defaultWaitTime, time.Millisecond)
+	down.Store(false)
+	close(retry)
+
+	assert.Eventually(t, func() bool {
+		for i := 1; i <= identities; i++ {
+			if _, err := totals.Get(1, identity.FromAddress(fmt.Sprintf("0x%040x", i)), testHermes); err != nil {
+				return false
+			}
+		}
+		return true
+	}, 10*defaultWaitTime, 10*time.Millisecond)
+
+	assert.EqualValues(t, identities, answers.Load(), "one request per identity is enough")
+	assert.LessOrEqual(t, maxInFlight.Load(), int64(maxGrandTotalLoads))
+}
+
+// gatedBackOff lets a retry start only after the gate is closed.
+type gatedBackOff struct {
+	gate chan struct{}
+}
+
+func (b *gatedBackOff) Reset() {}
+
+func (b *gatedBackOff) NextBackOff() time.Duration {
+	<-b.gate
+	return time.Millisecond
+}
+
+func TestIsUnknownToHermes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(mockConsumerDataResponse))
+	}))
+	defer server.Close()
+	caller := NewHermesCaller(requests.NewHTTPClient("0.0.0.0", time.Second), server.URL)
+
+	_, err := caller.GetConsumerData(defaultChainID+1, "0x74CbcbBfEd45D7836D270068116440521033EDc7", -1)
+	assert.True(t, isUnknownToHermes(err), "Hermes answered without this chain: %v", err)
+
+	assert.False(t, isUnknownToHermes(nil))
+	assert.False(t, isUnknownToHermes(errHermesDown))
+	assert.False(t, isUnknownToHermes(ErrHermesInternal))
+	assert.False(t, isUnknownToHermes(errors.New("connection refused")))
+}

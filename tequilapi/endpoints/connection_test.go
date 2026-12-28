@@ -19,6 +19,7 @@ package endpoints
 
 import (
 	"context"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -510,6 +511,34 @@ func TestConnectReturnsConnectCancelledStatusWhenErrConnectionCancelledIsEncount
 
 	assert.Equal(t, http.StatusUnprocessableEntity, resp.Code)
 	assert.Equal(t, "err_connection_cancelled", apierror.Parse(resp.Result()).Err.Code)
+}
+
+func TestConnectReturnsErrorIfPromisedAmountIsUnknown(t *testing.T) {
+	manager := mockConnectionManager{}
+	manager.onConnectReturn = fmt.Errorf("%w: connection refused", connection.ErrPromisedAmountUnknown)
+
+	mockProposalProvider := mockRepositoryWithProposal("required-node", "openvpn")
+	req := httptest.NewRequest(
+		http.MethodPut,
+		"/connection",
+		strings.NewReader(
+			`{
+				"consumer_id" : "my-identity",
+				"provider_id" : "required-node",
+				"hermes_id" : "hermes"
+			}`))
+	resp := httptest.NewRecorder()
+
+	g := summonTestGin()
+	err := AddRoutesForConnection(&manager, nil, mockProposalProvider, mockIdentityRegistryInstance, eventbus.New(), &mockAddressProvider{})(g)
+	assert.NoError(t, err)
+
+	g.ServeHTTP(resp, req)
+
+	assert.Equal(t, http.StatusUnprocessableEntity, resp.Code)
+	apiErr := apierror.Parse(resp.Result())
+	assert.Equal(t, "err_connection_promised_amount_unknown", apiErr.Err.Code)
+	assert.Contains(t, apiErr.Err.Message, "connection refused")
 }
 
 func TestConnectReturnsErrorIfNoProposals(t *testing.T) {

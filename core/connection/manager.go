@@ -66,6 +66,9 @@ var (
 	ErrInsufficientBalance = errors.New("insufficient balance")
 	// ErrUnlockRequired indicates that the consumer identity has not been unlocked yet
 	ErrUnlockRequired = errors.New("unlock required")
+	// ErrPromisedAmountUnknown indicates that the amount which the consumer has already promised could not be loaded
+	// from Hermes. Without it the consumer cannot pay, and the provider would end the session.
+	ErrPromisedAmountUnknown = errors.New("could not load the already promised amount from hermes")
 )
 
 // IPCheckConfig contains common params for connection ip check.
@@ -159,7 +162,7 @@ type PriceGetter interface {
 }
 
 type validator interface {
-	Validate(chainID int64, consumerID identity.Identity, p market.Price) error
+	Validate(chainID int64, consumerID identity.Identity, hermesID common.Address, p market.Price) error
 }
 
 // TimeGetter function returns current time
@@ -286,7 +289,7 @@ func (m *connectionManager) Connect(consumerID identity.Identity, hermesID commo
 
 	prc := m.priceFromProposal(*proposal)
 
-	err = m.validator.Validate(m.chainID(), consumerID, prc)
+	err = m.validator.Validate(m.chainID(), consumerID, hermesID, prc)
 	if err != nil {
 		return err
 	}

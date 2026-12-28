@@ -229,11 +229,8 @@ func (ip *InvoicePayer) calculateAmountToPromise(invoice crypto.Invoice) (toProm
 	diff = safeSub(invoice.AgreementTotal, ip.lastInvoice.AgreementTotal)
 	totalPromised, err := ip.deps.ConsumerTotalsStorage.Get(ip.chainID(), ip.deps.Identity, ip.deps.HermesAddress)
 	if err != nil {
-		if err != ErrNotFound {
-			return new(big.Int), new(big.Int), fmt.Errorf("could not get previous grand total: %w", err)
-		}
-		log.Debug().Msg("No previous promised total, assuming 0")
-		totalPromised = new(big.Int)
+		// A missing total is not zero. It has not been loaded from Hermes, which rejects lower promises.
+		return new(big.Int), new(big.Int), fmt.Errorf("could not get previous grand total: %w", err)
 	}
 
 	// This is a new agreement, we need to take in the agreement total and just add it to total promised

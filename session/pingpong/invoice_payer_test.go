@@ -250,6 +250,7 @@ func Test_InvoicePayer_SendsMessage_OnFreeService(t *testing.T) {
 		ConsumerTotalsStorage:     totalsStorage,
 		TimeTracker:               &tracker,
 		EventBus:                  mocks.NewEventBus(),
+		ChainID:                   1,
 		Ks:                        ks,
 		AddressProvider:           &mockAddressProvider{},
 		Identity:                  identity.FromAddress(acc.Address.Hex()),
@@ -432,19 +433,6 @@ func TestInvoicePayer_incrementGrandTotalPromised(t *testing.T) {
 			want:    new(big.Int),
 		},
 		{
-			name: "adds to zero if no previous value",
-			fields: fields{
-				consumerTotalsStorage: &mockConsumerTotalsStorage{
-					bus: eventbus.New(),
-				},
-			},
-			args: args{
-				amount: big.NewInt(11),
-			},
-			wantErr: false,
-			want:    big.NewInt(11),
-		},
-		{
 			name: "adds to value if found",
 			fields: fields{
 				consumerTotalsStorage: &mockConsumerTotalsStorage{
@@ -513,7 +501,28 @@ func TestInvoicePayer_calculateAmountToPromise(t *testing.T) {
 			wantDiff:      big.NewInt(0),
 		},
 		{
-			name: "assumes zero",
+			name: "does not take an unknown total for zero",
+			fields: fields{
+				consumerTotalsStorage: &mockConsumerTotalsStorage{
+					err: ErrNotFound,
+				},
+				lastInvoice: crypto.Invoice{
+					AgreementID:    new(big.Int),
+					AgreementTotal: new(big.Int),
+					TransactorFee:  new(big.Int),
+				},
+			},
+			invoice: crypto.Invoice{
+				AgreementTotal: big.NewInt(10),
+				AgreementID:    new(big.Int),
+				TransactorFee:  new(big.Int),
+			},
+			wantErr:       true,
+			wantToPromise: big.NewInt(0),
+			wantDiff:      big.NewInt(0),
+		},
+		{
+			name: "starts from zero if that is the known total",
 			fields: fields{
 				consumerTotalsStorage: &mockConsumerTotalsStorage{
 					res: new(big.Int),

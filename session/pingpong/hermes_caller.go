@@ -334,7 +334,7 @@ func (ac *HermesCaller) GetConsumerData(chainID int64, id string, cacheTime time
 
 	data, ok := resp[chainID]
 	if !ok {
-		return HermesUserInfo{}, fmt.Errorf("could not get data for chain ID: %d", chainID)
+		return HermesUserInfo{}, fmt.Errorf("%w: %d", errHermesNoChainData, chainID)
 	}
 
 	err = data.LatestPromise.isValid(id)
@@ -578,6 +578,15 @@ var ErrHermesHashlockMissmatch = errors.New("hashlock missmatch")
 
 // ErrHermesNotFound occurs when a requested resource is not found
 var ErrHermesNotFound = errors.New("resource not found")
+
+// errHermesNoChainData occurs when hermes knows the consumer, but only on other chains.
+var errHermesNoChainData = errors.New("could not get data for chain ID")
+
+// isUnknownToHermes tells if hermes answered that it has no record of the consumer on the
+// requested chain, so the consumer has not promised anything there. No other error means that.
+func isUnknownToHermes(err error) bool {
+	return errors.Is(err, ErrHermesNotFound) || errors.Is(err, errHermesNoChainData)
+}
 
 // ErrTooManyRequests occurs when we call the reveal R or request promise errors asynchronously at the same time.
 var ErrTooManyRequests = errors.New("too many simultaneous requests")

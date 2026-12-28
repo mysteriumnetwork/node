@@ -88,10 +88,10 @@ func TestConsumerTotalStorage(t *testing.T) {
 	someUnusedChannel := identity.FromAddress("someUnusedChannel")
 
 	addAmount = big.NewInt(15)
+	// an unknown total is not zero, so nothing can be added to it
 	err = consumerTotalsStorage.Add(1, someUnusedChannel, hermesAddress, addAmount)
-	assert.NoError(t, err)
+	assert.Equal(t, ErrNotFound, err)
 
-	a, err = consumerTotalsStorage.Get(1, someUnusedChannel, hermesAddress)
-	assert.NoError(t, err)
-	assert.EqualValues(t, addAmount, a)
+	_, err = consumerTotalsStorage.Get(1, someUnusedChannel, hermesAddress)
+	assert.Equal(t, ErrNotFound, err)
 }

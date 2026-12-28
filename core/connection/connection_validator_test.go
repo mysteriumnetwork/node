@@ -18,9 +18,11 @@
 package connection
 
 import (
+	"errors"
 	"math/big"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/mysteriumnetwork/node/identity"
@@ -125,7 +127,7 @@ func TestValidator_Validate(t *testing.T) {
 				consumerBalanceGetter: tt.fields.consumerBalanceGetter,
 				unlockChecker:         tt.fields.unlockChecker,
 			}
-			err := v.Validate(tt.args.chainID, tt.args.consumerID, tt.args.price)
+			err := v.Validate(tt.args.chainID, tt.args.consumerID, hermesID, tt.args.price)
 			if tt.wantErr != nil {
 				assert.EqualError(t, err, tt.wantErr.Error(), tt.name)
 			} else {
@@ -133,6 +135,23 @@ func TestValidator_Validate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidator_Validate_PromisedAmountUnknown(t *testing.T) {
+	hermesDown := errors.New("connection refused")
+	v := NewValidator(
+		// The balance is also too low, but it cannot be trusted without the promised amount.
+		&mockConsumerBalanceGetter{toReturn: big.NewInt(0), grandTotalErr: hermesDown},
+		&mockUnlockChecker{toReturn: true},
+	)
+
+	err := v.Validate(1, identity.FromAddress("whatever"), hermesID, market.Price{
+		PricePerHour: big.NewInt(6000),
+		PricePerGiB:  big.NewInt(6000),
+	})
+
+	assert.ErrorIs(t, err, ErrPromisedAmountUnknown)
+	assert.ErrorIs(t, err, hermesDown)
 }
 
 type mockUnlockChecker struct {
@@ -147,6 +166,12 @@ type mockConsumerBalanceGetter struct {
 	needSync    bool
 	toReturn    *big.Int
 	forceReturn *big.Int
+
+	grandTotalErr error
+}
+
+func (mcbg *mockConsumerBalanceGetter) EnsureGrandTotal(chainID int64, id identity.Identity, hermesID common.Address) error {
+	return mcbg.grandTotalErr
 }
 
 func (mcbg *mockConsumerBalanceGetter) NeedsForceSync(chainID int64, id identity.Identity) bool {
