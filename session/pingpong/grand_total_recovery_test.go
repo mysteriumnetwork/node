@@ -192,7 +192,10 @@ func TestGrandTotal_StopsRetryingWhenNodeStops(t *testing.T) {
 
 	tracker.Stop()
 
-	assert.ErrorIs(t, waitForResult(done), context.Canceled)
+	// The error depends on what the retry was doing when the node stopped.
+	err := waitForResult(done)
+	assert.Error(t, err)
+	assert.NotErrorIs(t, err, errStillRunning)
 	assertGrandTotalUnknown(t, totals)
 }
 
@@ -261,12 +264,48 @@ func TestGrandTotal_UnregisteredBalanceDoesNotWaitForHermes(t *testing.T) {
 	assertGrandTotalUnknown(t, totals)
 }
 
+func TestGrandTotal_KnownTotalKeepsTrackingTopUps(t *testing.T) {
+	hermes := &fakeHermes{err: errHermesDown}
+	tracker, totals, bus := newGrandTotalTestTracker(t, hermes)
+	chain := &fakeChain{}
+	chain.balance.Store(1000)
+	tracker.consumerBalanceChecker = chain
+	tracker.cfg.LongSync.Interval = 5 * time.Millisecond
+	assert.NoError(t, tracker.Subscribe(bus))
+
+	// The new total starts a balance update of its own.
+	assert.NoError(t, totals.Store(1, testConsumer, testHermes, big.NewInt(300)))
+	assert.Eventually(t, func() bool { return tracker.GetBalance(1, testConsumer).Int64() == 700 }, defaultWaitTime, time.Millisecond)
+
+	bus.Publish(identity.AppTopicIdentityUnlock, identity.AppEventIdentityUnlock{ChainID: 1, ID: testConsumer})
+	assert.Eventually(t, func() bool { return hermes.callCount() > 5 }, defaultWaitTime, time.Millisecond)
+
+	// Hermes is still down, so only the periodic sync can find the top-up.
+	chain.balance.Store(2000)
+	assert.Eventually(t, func() bool { return tracker.GetBalance(1, testConsumer).Int64() == 1700 }, defaultWaitTime, time.Millisecond)
+}
+
+// fakeChain has a channel with a balance that can change.
+type fakeChain struct {
+	balance atomic.Int64
+}
+
+func (c *fakeChain) GetConsumerChannel(int64, common.Address, common.Address) (client.ConsumerChannel, error) {
+	return client.ConsumerChannel{Balance: big.NewInt(c.balance.Load()), Settled: big.NewInt(0)}, nil
+}
+
+func (c *fakeChain) GetMystBalance(int64, common.Address, common.Address) (*big.Int, error) {
+	return big.NewInt(c.balance.Load()), nil
+}
+
+var errStillRunning = errors.New("still running")
+
 func waitForResult(done <-chan error) error {
 	select {
 	case err := <-done:
 		return err
 	case <-time.After(defaultWaitTime):
-		return errors.New("timed out")
+		return errStillRunning
 	}
 }
 

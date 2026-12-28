@@ -278,6 +278,11 @@ func (cbt *ConsumerBalanceTracker) handleUnlockEvent(data identity.AppEventIdent
 		if _, err := cbt.updateUnregisteredBalance(data.ChainID, data.ID); err != nil {
 			log.Error().Err(err).Msg("could not get unregistered balance")
 		}
+	}
+
+	// Neither do top-ups, unless the grand total is needed to calculate the balance and still unknown.
+	trackTopUpsNow := unregistered || cbt.isGrandTotalKnown(data.ChainID, data.ID)
+	if trackTopUpsNow {
 		go cbt.lifetimeBCSync(data.ChainID, data.ID)
 	}
 
@@ -293,7 +298,7 @@ func (cbt *ConsumerBalanceTracker) handleUnlockEvent(data identity.AppEventIdent
 		cbt.ForceBalanceUpdate(data.ChainID, data.ID)
 	}
 
-	if !unregistered {
+	if !trackTopUpsNow {
 		go cbt.lifetimeBCSync(data.ChainID, data.ID)
 	}
 }
@@ -658,7 +663,7 @@ func (cbt *ConsumerBalanceTracker) recoverGrandTotalPromised(chainID int64, id i
 	}
 
 	attempt := cbt.loadGrandTotal
-	if _, err := cbt.consumerGrandTotalsStorage.Get(chainID, id, hermes); err == nil {
+	if cbt.isGrandTotalKnown(chainID, id) {
 		// A balance update has loaded the total before the unlock. The identity may have
 		// promised more on another node since, so keep asking until Hermes confirms it.
 		attempt = cbt.requestGrandTotal
@@ -696,6 +701,16 @@ func (cbt *ConsumerBalanceTracker) recoverGrandTotalPromised(chainID int64, id i
 	}
 
 	return err
+}
+
+func (cbt *ConsumerBalanceTracker) isGrandTotalKnown(chainID int64, id identity.Identity) bool {
+	hermes, err := cbt.addressProvider.GetActiveHermes(chainID)
+	if err != nil {
+		return false
+	}
+
+	_, err = cbt.consumerGrandTotalsStorage.Get(chainID, id, hermes)
+	return err == nil
 }
 
 // newGrandTotalBackOff never gives up. The pauses are randomized, so that identities which
