@@ -296,6 +296,21 @@ func Test_ServiceStartInvalidType(t *testing.T) {
 	assert.Equal(t, "invalid_value", apiErr.Err.Fields["type"].Code)
 }
 
+type exitedServiceManager struct{ mockServiceManager }
+
+func (*exitedServiceManager) Service(service.ID) *service.Instance { return nil }
+
+func Test_ServiceStart_ExitedDuringStartup(t *testing.T) {
+	g := summonTestGin()
+	err := AddRoutesForService(&exitedServiceManager{}, fakeOptionsParser, &mockProposalRepository{}, nil)(g)
+	assert.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/services", strings.NewReader(`{"provider_id":"node1","type":"testprotocol"}`))
+	resp := httptest.NewRecorder()
+	g.ServeHTTP(resp, req)
+	assert.Equal(t, http.StatusInternalServerError, resp.Code)
+	assert.Contains(t, resp.Body.String(), "Service exited during startup")
+}
+
 func Test_ServiceStart_InvalidType(t *testing.T) {
 	req := httptest.NewRequest(
 		http.MethodPost,
