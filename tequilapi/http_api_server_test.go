@@ -91,11 +91,21 @@ func TestStoppedServerDoesNotAnswerOnOpenConnections(t *testing.T) {
 	require.Equal(t, "ok", body)
 
 	server.Stop()
-	server.Wait()
+	assert.NoError(t, server.Wait(), "the server was stopped on purpose")
 
 	_, err = get(client, url)
 	assert.Error(t, err)
 	server.Stop() // must be safe to repeat
+}
+
+func TestWaitReportsFailedServer(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server, err := NewServer(listener, *node.GetOptions(), nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, listener.Close())
+	server.StartServing()
+	assert.Error(t, server.Wait())
 }
 
 func TestStopLetsRequestsInProgressFinish(t *testing.T) {

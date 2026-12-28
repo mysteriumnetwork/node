@@ -127,7 +127,8 @@ func (server *apiServer) Stop() {
 	server.listener.Close()
 }
 
-// Wait method waits for http server to finish handling requests (i.e. when Stop() was called)
+// Wait method waits for http server to finish handling requests (i.e. when Stop() was called).
+// It returns an error only if the server ended for another reason.
 func (server *apiServer) Wait() error {
 	return <-server.errorChannel
 }
@@ -149,7 +150,11 @@ func (server *apiServer) StartServing() {
 }
 
 func (server *apiServer) serve() {
-	server.errorChannel <- server.http.Serve(server.listener)
+	err := server.http.Serve(server.listener)
+	if errors.Is(err, http.ErrServerClosed) {
+		err = nil // Stop was called.
+	}
+	server.errorChannel <- err
 }
 
 func extractBoundAddress(listener net.Listener) (string, error) {

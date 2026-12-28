@@ -17,6 +17,7 @@
 package cmd
 
 import (
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -36,11 +37,12 @@ import (
 type closingSessions struct {
 	connection.MultiManager
 	disconnect func()
+	err        error
 }
 
 func (m *closingSessions) Disconnect(int) error {
 	m.disconnect()
-	return nil
+	return m.err
 }
 
 type noopNodePart struct{}
@@ -104,4 +106,31 @@ func TestNodeStopsAPIBeforeClosingSessions(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Wait must return after Kill")
 	}
+}
+
+func TestShutdownCleansUpOnce(t *testing.T) {
+	closing, closed := make(chan struct{}, 2), make(chan struct{})
+	sessions := &closingSessions{
+		disconnect: func() {
+			closing <- struct{}{}
+			<-closed
+		},
+		err: errors.New("session is stuck"),
+	}
+	di := &Dependencies{Node: NewNode(sessions, tequilapi.NewNoopAPIServer(), noopNodePart{}, noopNodePart{}, noopNodePart{})}
+
+	results := make(chan error, 2)
+	go func() { results <- di.Shutdown() }()
+	<-closing
+	go func() { results <- di.Shutdown() }()
+	select {
+	case <-results:
+		t.Fatal("the process exits after Shutdown, so it must not return before the cleanup is done")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(closed)
+	for range 2 {
+		assert.ErrorIs(t, <-results, sessions.err)
+	}
+	assert.Empty(t, closing, "the cleanup must not run again")
 }
