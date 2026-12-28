@@ -33,7 +33,6 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/mysteriumnetwork/node/config"
-	nodevent "github.com/mysteriumnetwork/node/core/node/event"
 	"github.com/mysteriumnetwork/node/eventbus"
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/identity/registry"
@@ -166,10 +165,6 @@ func (cbt *ConsumerBalanceTracker) Subscribe(bus eventbus.Subscriber) error {
 	if err != nil {
 		return err
 	}
-	err = bus.SubscribeAsync(nodevent.AppTopicNode, cbt.handleNodeEvent)
-	if err != nil {
-		return err
-	}
 	err = bus.SubscribeAsync(event.AppTopicGrandTotalChanged, cbt.handleGrandTotalChanged)
 	if err != nil {
 		return err
@@ -268,6 +263,7 @@ func (cbt *ConsumerBalanceTracker) handleUnlockEvent(data identity.AppEventIdent
 	if err != nil {
 		log.Error().Err(err).Msg("Could not recover get registration status")
 	}
+	unregistered := err == nil && status == registry.Unregistered
 
 	// ConsumerTotalsStorage.Store publishes GrandTotalChanged asynchronously.
 	// Establish the transactor bounty first so that event cannot race with this
@@ -277,8 +273,16 @@ func (cbt *ConsumerBalanceTracker) handleUnlockEvent(data identity.AppEventIdent
 		cbt.alignWithTransactor(data.ChainID, data.ID)
 	}
 
-	// This takes as long as Hermes is unavailable. A balance cannot be calculated without
-	// the grand total, so updating it before that would only add requests to Hermes.
+	// The balance of an unregistered identity does not depend on Hermes, so do not wait for it.
+	if unregistered {
+		if _, err := cbt.updateUnregisteredBalance(data.ChainID, data.ID); err != nil {
+			log.Error().Err(err).Msg("could not get unregistered balance")
+		}
+		go cbt.lifetimeBCSync(data.ChainID, data.ID)
+	}
+
+	// This takes as long as Hermes is unavailable. Other balances cannot be calculated without
+	// the grand total, so updating them before that would only add requests to Hermes.
 	err = cbt.recoverGrandTotalPromised(data.ChainID, data.ID)
 	if err != nil {
 		log.Error().Err(err).Msg("Could not recover Grand Total Promised")
@@ -289,7 +293,9 @@ func (cbt *ConsumerBalanceTracker) handleUnlockEvent(data identity.AppEventIdent
 		cbt.ForceBalanceUpdate(data.ChainID, data.ID)
 	}
 
-	go cbt.lifetimeBCSync(data.ChainID, data.ID)
+	if !unregistered {
+		go cbt.lifetimeBCSync(data.ChainID, data.ID)
+	}
 }
 
 func (cbt *ConsumerBalanceTracker) handleGrandTotalChanged(ev event.AppEventGrandTotalChanged) {
@@ -515,29 +521,12 @@ func (cbt *ConsumerBalanceTracker) ForceBalanceUpdate(chainID int64, id identity
 			return fallback.BCBalance
 		}
 
-		var unregisteredBalance *big.Int
-		// If registration is in progress, check transactor for bounty amount.
-		bountyAmount, ok := cbt.getTransactorBounty(chainID, id)
-		if ok {
-			// if bounty from transactor is 0 it will be the unregistered balance of the channel.
-			unregisteredBalance = bountyAmount
-		} else {
-			// If error was not for connection it indicates we're not registered, check for unregistered balance.
-			unregisteredBalance, err = cbt.getUnregisteredChannelBalance(chainID, id)
-			if err != nil {
-				log.Error().Err(err).Msg("could not get unregistered balance")
-				return fallback.BCBalance
-			}
+		// If error was not for connection it indicates we're not registered, check for unregistered balance.
+		unregisteredBalance, err := cbt.updateUnregisteredBalance(chainID, id)
+		if err != nil {
+			log.Error().Err(err).Msg("could not get unregistered balance")
+			return fallback.BCBalance
 		}
-
-		cbt.setBalance(chainID, id, ConsumerBalance{
-			BCBalance:          unregisteredBalance,
-			BCSettled:          new(big.Int),
-			GrandTotalPromised: new(big.Int),
-		})
-
-		currentBalance, _ := cbt.getBalance(chainID, id)
-		go cbt.publishChangeEvent(id, new(big.Int), currentBalance.GetBalance())
 		return unregisteredBalance
 	}
 
@@ -561,6 +550,30 @@ func (cbt *ConsumerBalanceTracker) ForceBalanceUpdate(chainID int64, id identity
 	currentBalance, _ := cbt.getBalance(chainID, id)
 	go cbt.publishChangeEvent(id, before, currentBalance.GetBalance())
 	return currentBalance.GetBalance()
+}
+
+// updateUnregisteredBalance updates the balance of an identity that has no channel on the blockchain yet.
+func (cbt *ConsumerBalanceTracker) updateUnregisteredBalance(chainID int64, id identity.Identity) (*big.Int, error) {
+	// If registration is in progress, the balance is the bounty amount from the transactor.
+	// If that is 0, it was set to the unregistered balance of the channel.
+	balance, ok := cbt.getTransactorBounty(chainID, id)
+	if !ok {
+		var err error
+		balance, err = cbt.getUnregisteredChannelBalance(chainID, id)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	cbt.setBalance(chainID, id, ConsumerBalance{
+		BCBalance:          balance,
+		BCSettled:          new(big.Int),
+		GrandTotalPromised: new(big.Int),
+	})
+
+	currentBalance, _ := cbt.getBalance(chainID, id)
+	go cbt.publishChangeEvent(id, new(big.Int), currentBalance.GetBalance())
+	return balance, nil
 }
 
 func (cbt *ConsumerBalanceTracker) handleRegistrationEvent(event registry.AppEventIdentityRegistration) {
@@ -637,8 +650,20 @@ func (cbt *ConsumerBalanceTracker) getTransactorBalance(ctx context.Context, cha
 }
 
 // recoverGrandTotalPromised loads the grand total of the identity and keeps trying while
-// Hermes is unavailable. It returns an error only if the node stops first.
+// Hermes is unavailable. It returns an error only if the chain is unknown or the node stops first.
 func (cbt *ConsumerBalanceTracker) recoverGrandTotalPromised(chainID int64, id identity.Identity) error {
+	hermes, err := cbt.addressProvider.GetActiveHermes(chainID)
+	if err != nil {
+		return fmt.Errorf("could not get active hermes address: %w", err)
+	}
+
+	attempt := cbt.loadGrandTotal
+	if _, err := cbt.consumerGrandTotalsStorage.Get(chainID, id, hermes); err == nil {
+		// A balance update has loaded the total before the unlock. The identity may have
+		// promised more on another node since, so keep asking until Hermes confirms it.
+		attempt = cbt.requestGrandTotal
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -650,21 +675,11 @@ func (cbt *ConsumerBalanceTracker) recoverGrandTotalPromised(chainID int64, id i
 		}
 	}()
 
-	failures := 0
 	load := func() error {
-		hermes, err := cbt.addressProvider.GetActiveHermes(chainID)
-		if err != nil {
-			return fmt.Errorf("could not get active hermes address: %w", err)
-		}
-
-		if failures == 0 {
-			// Ask Hermes even if the total is known. A balance update can load it before
-			// the unlock, and the identity may have promised more on another node since.
-			return cbt.requestGrandTotal(ctx, chainID, id, hermes)
-		}
-		return cbt.loadGrandTotal(ctx, chainID, id, hermes)
+		return attempt(ctx, chainID, id, hermes)
 	}
 
+	failures := 0
 	onFailure := func(err error, next time.Duration) {
 		failures++
 		level := zerolog.DebugLevel
@@ -675,7 +690,7 @@ func (cbt *ConsumerBalanceTracker) recoverGrandTotalPromised(chainID int64, id i
 			Msgf("Could not load Grand Total Promised, will retry in %s", next)
 	}
 
-	err := backoff.RetryNotify(load, backoff.WithContext(cbt.newGrandTotalBackOff(), ctx), onFailure)
+	err = backoff.RetryNotify(load, backoff.WithContext(cbt.newGrandTotalBackOff(), ctx), onFailure)
 	if err == nil && failures > 0 {
 		log.Info().Str("identity", id.Address).Msgf("Loaded Grand Total Promised after %d failed attempts", failures)
 	}
@@ -794,13 +809,8 @@ func (cbt *ConsumerBalanceTracker) promisedAmount(data HermesUserInfo, chainID i
 	return promised, nil
 }
 
-func (cbt *ConsumerBalanceTracker) handleNodeEvent(ev nodevent.Payload) {
-	if ev.Status == nodevent.StatusStopped {
-		cbt.handleStopEvent()
-	}
-}
-
-func (cbt *ConsumerBalanceTracker) handleStopEvent() {
+// Stop ends all background work of the tracker.
+func (cbt *ConsumerBalanceTracker) Stop() {
 	cbt.once.Do(func() {
 		close(cbt.stop)
 	})

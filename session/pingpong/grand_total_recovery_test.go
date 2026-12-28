@@ -34,9 +34,9 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/stretchr/testify/assert"
 
-	nodevent "github.com/mysteriumnetwork/node/core/node/event"
 	"github.com/mysteriumnetwork/node/eventbus"
 	"github.com/mysteriumnetwork/node/identity"
+	"github.com/mysteriumnetwork/node/identity/registry"
 	"github.com/mysteriumnetwork/node/requests"
 	"github.com/mysteriumnetwork/payments/client"
 )
@@ -92,13 +92,19 @@ func newGrandTotalTestTracker(t *testing.T, hermes consumerInfoGetter) (*Consume
 		},
 	}
 
-	tracker := NewConsumerBalanceTracker(bus, chain, totals, hermes, &mockTransactor{}, &mockRegistrationStatusProvider{}, &mockAddressProvider{}, &mockBlockchainInfoProvider{}, defaultCfg)
+	tracker := NewConsumerBalanceTracker(bus, chain, totals, hermes, &mockTransactor{}, registeredIdentities{}, &mockAddressProvider{}, &mockBlockchainInfoProvider{}, defaultCfg)
 	tracker.newGrandTotalBackOff = func() backoff.BackOff {
 		return backoff.NewConstantBackOff(5 * time.Millisecond)
 	}
-	t.Cleanup(tracker.handleStopEvent)
+	t.Cleanup(tracker.Stop)
 
 	return tracker, totals, bus
+}
+
+type registeredIdentities struct{}
+
+func (registeredIdentities) GetRegistrationStatus(int64, identity.Identity) (registry.RegistrationStatus, error) {
+	return registry.Registered, nil
 }
 
 func assertGrandTotalUnknown(t *testing.T, totals *ConsumerTotalsStorage) {
@@ -178,51 +184,89 @@ func TestGrandTotal_HermesDownAtUnlock(t *testing.T) {
 
 func TestGrandTotal_StopsRetryingWhenNodeStops(t *testing.T) {
 	hermes := &fakeHermes{err: errHermesDown}
-	tracker, totals, bus := newGrandTotalTestTracker(t, hermes)
-	assert.NoError(t, tracker.Subscribe(bus))
+	tracker, totals, _ := newGrandTotalTestTracker(t, hermes)
 
 	done := make(chan error, 1)
 	go func() { done <- tracker.recoverGrandTotalPromised(1, testConsumer) }()
 	assert.Eventually(t, func() bool { return hermes.callCount() > 1 }, defaultWaitTime, time.Millisecond)
 
-	bus.Publish(nodevent.AppTopicNode, nodevent.Payload{Status: nodevent.StatusStarted})
-	select {
-	case <-done:
-		assert.Fail(t, "stopped retrying although the node is running")
-	case <-time.After(50 * time.Millisecond):
-	}
+	tracker.Stop()
 
-	bus.Publish(nodevent.AppTopicNode, nodevent.Payload{Status: nodevent.StatusStopped})
-	select {
-	case err := <-done:
-		assert.Error(t, err)
-	case <-time.After(defaultWaitTime):
-		assert.Fail(t, "still retrying after the node has stopped")
-	}
+	assert.ErrorIs(t, waitForResult(done), context.Canceled)
 	assertGrandTotalUnknown(t, totals)
 }
 
 func TestGrandTotal_UnlockRefreshesKnownTotal(t *testing.T) {
 	for _, tt := range []struct {
-		name     string
-		known    int64
-		err      error
-		expected int64
+		name            string
+		known, expected int64
 	}{
 		{name: "raises it if more was promised elsewhere", known: 200, expected: 300},
 		{name: "never lowers it", known: 400, expected: 400},
-		{name: "keeps it if Hermes is down", known: 200, err: errHermesDown, expected: 200},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			hermes := &fakeHermes{info: hermesAnswers[0].info, err: tt.err}
+			hermes := &fakeHermes{err: errHermesDown}
 			tracker, totals, _ := newGrandTotalTestTracker(t, hermes)
 			assert.NoError(t, totals.Store(1, testConsumer, testHermes, big.NewInt(tt.known)))
 
-			assert.NoError(t, tracker.recoverGrandTotalPromised(1, testConsumer))
+			done := make(chan error, 1)
+			go func() { done <- tracker.recoverGrandTotalPromised(1, testConsumer) }()
+			assert.Eventually(t, func() bool { return hermes.callCount() > 2 }, defaultWaitTime, time.Millisecond)
 
+			// The known total can be used until Hermes is back.
+			assert.NoError(t, tracker.EnsureGrandTotal(1, testConsumer, testHermes))
+			assertGrandTotal(t, totals, tt.known)
+
+			hermes.answer(hermesAnswers[0].info, nil)
+			assert.NoError(t, waitForResult(done))
 			assertGrandTotal(t, totals, tt.expected)
-			assert.Equal(t, 1, hermes.callCount(), "a known total needs no further attempts")
 		})
+	}
+}
+
+func TestGrandTotal_RetryEndsWhenConnectLoadsTotal(t *testing.T) {
+	hermes := &fakeHermes{err: errHermesDown}
+	tracker, _, _ := newGrandTotalTestTracker(t, hermes)
+	retry := make(chan struct{})
+	tracker.newGrandTotalBackOff = func() backoff.BackOff { return &gatedBackOff{gate: retry} }
+
+	done := make(chan error, 1)
+	go func() { done <- tracker.recoverGrandTotalPromised(1, testConsumer) }()
+	assert.Eventually(t, func() bool { return hermes.callCount() == 1 }, defaultWaitTime, time.Millisecond)
+
+	hermes.answer(hermesAnswers[0].info, nil)
+	assert.Eventually(t, func() bool {
+		return tracker.EnsureGrandTotal(1, testConsumer, testHermes) == nil
+	}, defaultWaitTime, time.Millisecond)
+	calls := hermes.callCount()
+
+	close(retry)
+	assert.NoError(t, waitForResult(done))
+	assert.Equal(t, calls, hermes.callCount())
+}
+
+func TestGrandTotal_UnregisteredBalanceDoesNotWaitForHermes(t *testing.T) {
+	hermes := &fakeHermes{err: errHermesDown}
+	tracker, totals, bus := newGrandTotalTestTracker(t, hermes)
+	tracker.registry = &mockRegistrationStatusProvider{}
+	tracker.consumerBalanceChecker = &mockConsumerBalanceChecker{
+		errToReturn:         errors.New("no contract deployed"),
+		mystBalanceToReturn: big.NewInt(50),
+	}
+	assert.NoError(t, tracker.Subscribe(bus))
+
+	bus.Publish(identity.AppTopicIdentityUnlock, identity.AppEventIdentityUnlock{ChainID: 1, ID: testConsumer})
+
+	assert.Eventually(t, func() bool { return tracker.GetBalance(1, testConsumer).Int64() == 50 }, defaultWaitTime, time.Millisecond)
+	assertGrandTotalUnknown(t, totals)
+}
+
+func waitForResult(done <-chan error) error {
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(defaultWaitTime):
+		return errors.New("timed out")
 	}
 }
 
