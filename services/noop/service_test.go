@@ -36,13 +36,19 @@ func Test_Manager_ProvideConfig(t *testing.T) {
 }
 
 func Test_Manager_Serve_Stop(t *testing.T) {
-	manager := NewManager()
-	go func() {
-		err := manager.Serve(&service.Instance{})
-		assert.NoError(t, err)
-	}()
-
-	time.Sleep(time.Millisecond * 10)
-	err := manager.Stop()
-	assert.NoError(t, err)
+	for _, stopFirst := range []bool{false, true} {
+		manager := NewManager()
+		if stopFirst {
+			assert.NoError(t, manager.Stop())
+		}
+		served := make(chan error, 1)
+		go func() { served <- manager.Serve(&service.Instance{}) }()
+		assert.NoError(t, manager.Stop())
+		select {
+		case err := <-served:
+			assert.NoError(t, err)
+		case <-time.After(time.Second):
+			t.Fatal("Serve did not return after Stop")
+		}
+	}
 }
