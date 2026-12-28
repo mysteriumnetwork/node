@@ -82,6 +82,8 @@ func NewManager(
 	}
 }
 
+var _ service.Preparer = (*Manager)(nil)
+
 // Manager represents an instance of Wireguard service
 type Manager struct {
 	done        chan struct{}
@@ -272,7 +274,7 @@ func (m *Manager) startNewConnection(publicIP string, config wgcfg.DeviceConfig)
 // Serve starts service - does block
 func (m *Manager) Serve(instance *service.Instance) error {
 	log.Info().Msg("Wireguard: starting")
-	if err := m.start(instance); err != nil {
+	if err := m.Prepare(instance); err != nil {
 		return err
 	}
 
@@ -281,7 +283,9 @@ func (m *Manager) Serve(instance *service.Instance) error {
 	return nil
 }
 
-func (m *Manager) start(instance *service.Instance) error {
+// Prepare starts the DNS proxy, which all WireGuard-based services share. Serve calls it as well, for which it does
+// nothing the second time.
+func (m *Manager) Prepare(instance *service.Instance) error {
 	m.startStopMu.Lock()
 	defer m.startStopMu.Unlock()
 
@@ -290,6 +294,9 @@ func (m *Manager) start(instance *service.Instance) error {
 		// Stopped before it started.
 		return nil
 	default:
+	}
+	if m.serviceInstance != nil {
+		return nil
 	}
 
 	var err error
