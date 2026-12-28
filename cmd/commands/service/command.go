@@ -36,6 +36,7 @@ import (
 	"github.com/mysteriumnetwork/node/core/node"
 	"github.com/mysteriumnetwork/node/metadata"
 	"github.com/mysteriumnetwork/node/services"
+	"github.com/mysteriumnetwork/node/services/quic"
 	"github.com/mysteriumnetwork/node/tequilapi/client"
 	"github.com/mysteriumnetwork/node/tequilapi/contract"
 	"github.com/mysteriumnetwork/terms/terms-go"
@@ -120,19 +121,7 @@ type serviceCommand struct {
 
 // Run runs a command
 func (sc *serviceCommand) Run(ctx *cli.Context, cp *control.ControlPlane) (err error) {
-	serviceTypes := make([]string, 0)
-
-	activeServices := config.Current.GetString(config.FlagActiveServices.Name)
-	if len(activeServices) != 0 {
-		serviceTypes = strings.Split(activeServices, ",")
-	}
-
-	sc.tryRememberTOS(ctx, sc.errorChannel)
-	providerID := sc.unlockIdentity(
-		ctx.String(config.FlagIdentity.Name),
-		ctx.String(config.FlagIdentityPassphrase.Name),
-	)
-	log.Info().Msgf("Unlocked identity: %v", providerID)
+	serviceTypes := services.SplitTypes(config.Current.GetString(config.FlagActiveServices.Name))
 
 	if config.Current.GetString(config.FlagNodeVersion.Name) == "" {
 
@@ -151,10 +140,34 @@ func (sc *serviceCommand) Run(ctx *cli.Context, cp *control.ControlPlane) (err e
 		serviceTypes = append(serviceTypes, "monitoring")
 	}
 
-	// save the version
-	config.Current.SetUser(config.FlagNodeVersion.Name, metadata.BuildNumber)
-	config.Current.SaveUserConfig()
+	for _, serviceType := range serviceTypes {
+		if !services.IsTypeValid(serviceType) {
+			return errors.Errorf("unknown service type: %q", serviceType)
+		}
+	}
+	// Saved before anything that waits, as the API already accepts requests that change the selection.
+	saveServiceSelection(config.Current, serviceTypes)
 
+	sc.tryRememberTOS(ctx, sc.errorChannel)
+	providerID := sc.unlockIdentity(
+		ctx.String(config.FlagIdentity.Name),
+		ctx.String(config.FlagIdentityPassphrase.Name),
+	)
+	log.Info().Msgf("Unlocked identity: %v", providerID)
+
+	if err := sc.startConfiguredServices(providerID, serviceTypes); err != nil {
+		return err
+	}
+	if err := cp.Start(providerID); err != nil {
+		return err
+	}
+	return <-sc.errorChannel
+}
+
+// startConfiguredServices reads the service options only now, as the API can change them while the identity is being
+// unlocked.
+func (sc *serviceCommand) startConfiguredServices(providerID string, serviceTypes []string) error {
+	requests := make([]contract.ServiceStartRequest, 0, len(serviceTypes))
 	for _, serviceType := range serviceTypes {
 		serviceOpts, err := services.GetStartOptions(serviceType)
 		if err != nil {
@@ -167,13 +180,29 @@ func (sc *serviceCommand) Run(ctx *cli.Context, cp *control.ControlPlane) (err e
 			Options:        serviceOpts,
 		}
 
-		go sc.runService(startRequest)
+		requests = append(requests, startRequest)
 	}
 
-	if err := cp.Start(providerID); err != nil {
-		return err
+	for _, request := range requests {
+		go sc.runService(request)
 	}
-	return <-sc.errorChannel
+
+	return nil
+}
+
+func saveServiceSelection(cfg *config.Config, serviceTypes []string) {
+	selected := make([]string, 0, len(serviceTypes))
+	for _, serviceType := range serviceTypes {
+		// Scraping starts its QUIC companion automatically.
+		if serviceType != quic.ServiceType && !slices.Contains(selected, serviceType) {
+			selected = append(selected, serviceType)
+		}
+	}
+	cfg.SetUser(config.FlagActiveServices.Name, strings.Join(selected, ","))
+	cfg.SetUser(config.FlagNodeVersion.Name, metadata.BuildNumber)
+	if err := cfg.SaveUserConfig(); err != nil {
+		log.Warn().Err(err).Msg("Failed to save service selection and node version")
+	}
 }
 
 func (sc *serviceCommand) unlockIdentity(id, passphrase string) string {
@@ -219,7 +248,7 @@ func (sc *serviceCommand) tryRememberTOS(ctx *cli.Context, errCh chan error) {
 }
 
 func (sc *serviceCommand) runService(request contract.ServiceStartRequest) {
-	_, err := sc.tequilapi.ServiceStart(request)
+	_, err := sc.tequilapi.ServiceRestore(request)
 	if err != nil {
 		sc.errorChannel <- errors.Wrapf(err, "failed to run service %s", request.Type)
 	}

@@ -24,7 +24,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jinzhu/copier"
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog/log"
 
@@ -83,6 +82,8 @@ func NewManager(
 	}
 }
 
+var _ service.Preparer = (*Manager)(nil)
+
 // Manager represents an instance of Wireguard service
 type Manager struct {
 	done        chan struct{}
@@ -120,6 +121,13 @@ func (m *Manager) ProvideConfig(sessionID string, sessionConfig json.RawMessage,
 	}
 
 	remoteConn.Close()
+	m.startStopMu.Lock()
+	instance, outboundIP := m.serviceInstance, m.outboundIP
+	m.startStopMu.Unlock()
+	if instance == nil {
+		return nil, errors.New("WireGuard service is not running")
+	}
+
 	listenPort := remoteConn.LocalAddr().(*net.UDPAddr).Port
 	keepAlive := 0
 	if p2p.IsReverseConnected(remoteConn) {
@@ -147,7 +155,7 @@ func (m *Manager) ProvideConfig(sessionID string, sessionConfig json.RawMessage,
 
 	var dnsIP net.IP
 	var releaseTrafficFirewall firewall.IncomingRuleRemove
-	if m.serviceInstance.PolicyProvider().HasDNSRules() {
+	if instance.PolicyProvider().HasDNSRules() {
 		releaseTrafficFirewall, err = m.trafficFirewall.BlockIncomingTraffic(providerConfig.Subnet)
 		if err != nil {
 			return nil, errors.Wrap(err, "failed to enable traffic blocking")
@@ -160,7 +168,7 @@ func (m *Manager) ProvideConfig(sessionID string, sessionConfig json.RawMessage,
 	natRules, err := m.natService.Setup(nat.Options{
 		VPNNetwork:    config.Consumer.IPAddress,
 		DNSIP:         dnsIP,
-		ProviderExtIP: net.ParseIP(m.outboundIP),
+		ProviderExtIP: net.ParseIP(outboundIP),
 	})
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to setup NAT/firewall rules")
@@ -176,17 +184,8 @@ func (m *Manager) ProvideConfig(sessionID string, sessionConfig json.RawMessage,
 		log.Error().Err(err).Msg("Could not start traffic shaper")
 	}
 
-	destroy := func() {
+	destroy := sync.OnceFunc(func() {
 		log.Info().Msgf("Cleaning up session %s", sessionID)
-		m.sessionCleanupMu.Lock()
-		defer m.sessionCleanupMu.Unlock()
-		_, ok := m.sessionCleanup[sessionID]
-		if !ok {
-			log.Info().Msgf("Session '%s' was already cleaned up, returning without changes", sessionID)
-			return
-		}
-		delete(m.sessionCleanup, sessionID)
-
 		statsPublisher.stop()
 
 		s.Clear(ifaceName)
@@ -210,9 +209,19 @@ func (m *Manager) ProvideConfig(sessionID string, sessionConfig json.RawMessage,
 		if err := m.resourcesAllocator.ReleaseIPNet(providerConfig.Subnet); err != nil {
 			log.Error().Err(err).Msg("Failed to release IP network")
 		}
-	}
+
+		m.sessionCleanupMu.Lock()
+		delete(m.sessionCleanup, sessionID)
+		m.sessionCleanupMu.Unlock()
+	})
 
 	m.sessionCleanupMu.Lock()
+	if m.sessionCleanup == nil {
+		// Stop detached the callbacks while this session was being configured.
+		m.sessionCleanupMu.Unlock()
+		destroy()
+		return nil, errors.New("WireGuard service stopped during session setup")
+	}
 	m.sessionCleanup[sessionID] = destroy
 	m.sessionCleanupMu.Unlock()
 
@@ -265,7 +274,7 @@ func (m *Manager) startNewConnection(publicIP string, config wgcfg.DeviceConfig)
 // Serve starts service - does block
 func (m *Manager) Serve(instance *service.Instance) error {
 	log.Info().Msg("Wireguard: starting")
-	if err := m.start(instance); err != nil {
+	if err := m.Prepare(instance); err != nil {
 		return err
 	}
 
@@ -274,7 +283,9 @@ func (m *Manager) Serve(instance *service.Instance) error {
 	return nil
 }
 
-func (m *Manager) start(instance *service.Instance) error {
+// Prepare starts the DNS proxy, which all WireGuard-based services share. Serve calls it as well, for which it does
+// nothing the second time.
+func (m *Manager) Prepare(instance *service.Instance) error {
 	m.startStopMu.Lock()
 	defer m.startStopMu.Unlock()
 
@@ -284,8 +295,9 @@ func (m *Manager) start(instance *service.Instance) error {
 		return nil
 	default:
 	}
-
-	m.serviceInstance = instance
+	if m.serviceInstance != nil {
+		return nil
+	}
 
 	var err error
 	m.outboundIP, err = m.ipResolver.GetOutboundIP()
@@ -293,14 +305,14 @@ func (m *Manager) start(instance *service.Instance) error {
 		return errors.Wrap(err, "could not get outbound IP")
 	}
 
-	// The proxy counts Run and Stop calls, even when Run fails.
-	m.dnsProxyUsed = true
 	if err := m.dnsProxy.Run(); err != nil {
 		log.Error().Err(err).Msg("Provider DNS will not be available")
 
 		return err
 	}
 
+	m.dnsProxyUsed = true
+	m.serviceInstance = instance
 	return nil
 }
 
@@ -310,19 +322,23 @@ func (m *Manager) Stop() error {
 	m.startStopMu.Lock()
 	defer m.startStopMu.Unlock()
 
-	cleanupWg := sync.WaitGroup{}
-
-	// prevent concurrent iteration and write
-	sessionCleanupCopy := make(map[string]func())
-	if err := copier.Copy(&sessionCleanupCopy, m.sessionCleanup); err != nil {
-		panic(err)
+	select {
+	case <-m.done:
+		return nil
+	default:
 	}
-	for k, v := range sessionCleanupCopy {
-		cleanupWg.Add(1)
-		go func(sessionID string, cleanup func()) {
-			defer cleanupWg.Done()
-			cleanup()
-		}(k, v)
+	m.serviceInstance = nil
+
+	// Detach the map under the same lock used by session creation and destruction.
+	// Callbacks now delete from the nil map, leaving the detached map safe to iterate.
+	m.sessionCleanupMu.Lock()
+	callbacks := m.sessionCleanup
+	m.sessionCleanup = nil
+	m.sessionCleanupMu.Unlock()
+
+	var cleanupWg sync.WaitGroup
+	for _, cleanup := range callbacks {
+		cleanupWg.Go(cleanup)
 	}
 	cleanupWg.Wait()
 

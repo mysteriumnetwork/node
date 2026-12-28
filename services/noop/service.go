@@ -33,12 +33,13 @@ var ErrAlreadyStarted = errors.New("service already started")
 
 // NewManager creates new instance of Noop service
 func NewManager() *Manager {
-	return &Manager{}
+	return &Manager{done: make(chan struct{})}
 }
 
 // Manager represents entrypoint for Noop service
 type Manager struct {
-	process sync.WaitGroup
+	done     chan struct{}
+	stopOnce sync.Once
 }
 
 // ProvideConfig provides the session configuration
@@ -48,15 +49,14 @@ func (manager *Manager) ProvideConfig(_ string, _ json.RawMessage, _ p2p.Service
 
 // Serve starts service - does block
 func (manager *Manager) Serve(instance *service.Instance) error {
-	manager.process.Add(1)
 	log.Info().Msg("Noop service started successfully")
-	manager.process.Wait()
+	<-manager.done
 	return nil
 }
 
 // Stop stops service
 func (manager *Manager) Stop() error {
-	manager.process.Done()
+	manager.stopOnce.Do(func() { close(manager.done) })
 	log.Info().Msg("Noop service stopped")
 	return nil
 }

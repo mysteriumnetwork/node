@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,7 +34,6 @@ import (
 	"github.com/mysteriumnetwork/node/core/service"
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/services"
-	tequilapi_client "github.com/mysteriumnetwork/node/tequilapi/client"
 	"github.com/mysteriumnetwork/node/tequilapi/contract"
 	"github.com/mysteriumnetwork/node/tequilapi/utils"
 )
@@ -43,7 +43,7 @@ type ServiceEndpoint struct {
 	serviceManager     ServiceManager
 	optionsParser      map[string]services.ServiceOptionsParser
 	proposalRepository proposalRepository
-	tequilaApiClient   *tequilapi_client.Client
+	savesQUICCompanion bool
 	activeServicesMu   sync.Mutex
 }
 
@@ -54,13 +54,14 @@ var (
 	serviceOptionsInvalid struct{}
 )
 
-// NewServiceEndpoint creates and returns service endpoint
-func NewServiceEndpoint(serviceManager ServiceManager, optionsParser map[string]services.ServiceOptionsParser, proposalRepository proposalRepository, tequilaApiClient *tequilapi_client.Client) *ServiceEndpoint {
+// NewServiceEndpoint creates and returns service endpoint. With savesQUICCompanion, the QUIC companion of scraping is
+// part of the saved selection, for a node that does not start its services through this endpoint.
+func NewServiceEndpoint(serviceManager ServiceManager, optionsParser map[string]services.ServiceOptionsParser, proposalRepository proposalRepository, savesQUICCompanion bool) *ServiceEndpoint {
 	return &ServiceEndpoint{
 		serviceManager:     serviceManager,
 		optionsParser:      optionsParser,
 		proposalRepository: proposalRepository,
-		tequilaApiClient:   tequilaApiClient,
+		savesQUICCompanion: savesQUICCompanion,
 	}
 }
 
@@ -196,6 +197,7 @@ func (se *ServiceEndpoint) ServiceStart(c *gin.Context) {
 		c.Error(apierror.Internal("Cannot start service: "+err.Error(), contract.ErrCodeServiceStart))
 		return
 	}
+	ignoreUserConfig, _ := strconv.ParseBool(c.Query("ignore_user_config"))
 	if sr.Type == "scraping" {
 		_, err := se.serviceManager.Start(
 			identity.FromAddress(sr.ProviderID),
@@ -203,6 +205,12 @@ func (se *ServiceEndpoint) ServiceStart(c *gin.Context) {
 			sr.AccessPolicies.IDs,
 			sr.Options,
 		)
+		if err != nil && se.savesQUICCompanion && !ignoreUserConfig {
+			// Scraping runs, but its companion does not. Without this, scraping would not be saved and be missing after a restart.
+			if instance := se.serviceManager.Service(id); instance != nil {
+				se.saveServiceSelection(instance, true)
+			}
+		}
 		if err == service.ErrorLocation {
 			c.Error(apierror.Unprocessable("Cannot detect location", contract.ErrCodeServiceLocation))
 			return
@@ -213,6 +221,10 @@ func (se *ServiceEndpoint) ServiceStart(c *gin.Context) {
 	}
 
 	instance := se.serviceManager.Service(id)
+	if instance == nil {
+		c.Error(apierror.Internal("Service exited during startup", contract.ErrCodeServiceStart))
+		return
+	}
 
 	c.Status(http.StatusCreated)
 	statusResponse, err := se.toServiceInfoResponse(id, instance)
@@ -221,8 +233,8 @@ func (se *ServiceEndpoint) ServiceStart(c *gin.Context) {
 		return
 	}
 
-	if ignoreUserConfig, _ := strconv.ParseBool(c.Query("ignore_user_config")); !ignoreUserConfig {
-		se.updateActiveServicesInUserConfig()
+	if !ignoreUserConfig {
+		se.saveServiceSelection(instance, true)
 	}
 
 	utils.WriteAsJSON(statusResponse, c.Writer)
@@ -253,46 +265,84 @@ func (se *ServiceEndpoint) ServiceStop(c *gin.Context) {
 		return
 	}
 
-	if err := se.serviceManager.Stop(id); err != nil {
-		c.Error(apierror.Internal("Cannot stop service: "+err.Error(), contract.ErrCodeServiceStop))
-		return
-	}
-
-	if instance.Type == "scraping" {
-		for _, instance := range se.serviceManager.List(false) {
-			if instance.Type == "quic_scraping" {
-				if err := se.serviceManager.Stop(instance.ID); err != nil {
-					c.Error(apierror.Internal("Cannot stop service: "+err.Error(), contract.ErrCodeServiceStop))
-					return
+	err := se.serviceManager.Stop(id)
+	if err == nil && instance.Type == "scraping" {
+		// Stopped before the save, during which another request can start scraping with a new companion.
+		for _, companion := range se.serviceManager.List(false) {
+			if companion.Type == "quic_scraping" {
+				if err = se.serviceManager.Stop(companion.ID); err != nil {
+					break
 				}
 			}
 		}
 	}
 
+	// Also after an error, as the service can be gone nevertheless.
 	if ignoreUserConfig, _ := strconv.ParseBool(c.Query("ignore_user_config")); !ignoreUserConfig {
-		se.updateActiveServicesInUserConfig()
+		se.saveServiceSelection(instance, false)
+	}
+	if err != nil {
+		c.Error(apierror.Internal("Cannot stop service: "+err.Error(), contract.ErrCodeServiceStop))
+		return
 	}
 
 	c.Status(http.StatusAccepted)
 }
 
-func (se *ServiceEndpoint) updateActiveServicesInUserConfig() {
-	// restrict concurrent update of ActiveServices property, so that statuses of all services are written the last
+// saveServiceSelection adds a started service to the saved selection or removes a stopped one. It leaves the others
+// alone: one that is not running may still be starting or may have failed, and one that is running may have been
+// started with ignore_user_config.
+func (se *ServiceEndpoint) saveServiceSelection(instance *service.Instance, started bool) {
+	// One change at a time, so that none is lost.
 	se.activeServicesMu.Lock()
 	defer se.activeServicesMu.Unlock()
 
-	runningInstances := se.serviceManager.List(false)
-	activeServices := make([]string, 0)
+	running := se.runningTypes()
+	saved, isSaved := config.Current.GetUserConfig()[config.FlagActiveServices.Name].(string)
+	switch {
+	case !se.savesQUICCompanion && instance.Type == "quic_scraping" && (started || !isSaved):
+		return // Scraping starts its QUIC companion automatically.
+	case started && se.serviceManager.Service(instance.ID) == nil:
+		return // It has exited, or another request has stopped it.
+	case !started && slices.Contains(running, instance.Type):
+		return // It could not be stopped, or another request has started it again.
+	}
 
-	for _, service := range runningInstances {
-		if service.Type != "quic_scraping" {
-			activeServices = append(activeServices, service.Type)
+	// There is no saved list after a reset through the config API or in a node that was started without services.
+	// Then the running services are saved.
+	selected := running
+	if isSaved {
+		selected = services.SplitTypes(saved)
+		switched := []string{instance.Type}
+		if instance.Type == "scraping" && (!started || slices.Contains(running, "quic_scraping")) {
+			switched = append(switched, "quic_scraping")
+		}
+		if !slices.ContainsFunc(switched, func(name string) bool { return slices.Contains(selected, name) != started }) {
+			return
+		}
+		// Unknown names are removed as well, as the node refuses to start with them.
+		selected = slices.DeleteFunc(selected, func(name string) bool {
+			return slices.Contains(switched, name) || !services.IsTypeValid(name)
+		})
+		if started {
+			selected = append(selected, switched...)
 		}
 	}
-	config := map[string]interface{}{
-		config.FlagActiveServices.Name: strings.Join(activeServices, ","),
+	config.Current.SetUser(config.FlagActiveServices.Name, strings.Join(selected, ","))
+	if err := config.Current.SaveUserConfig(); err != nil {
+		log.Warn().Err(err).Msg("Failed to save the service selection")
 	}
-	se.tequilaApiClient.SetConfig(config)
+}
+
+// runningTypes leaves out the QUIC companion of scraping if it is not saved.
+func (se *ServiceEndpoint) runningTypes() []string {
+	var types []string
+	for _, instance := range se.serviceManager.List(false) {
+		if (se.savesQUICCompanion || instance.Type != "quic_scraping") && !slices.Contains(types, instance.Type) {
+			types = append(types, instance.Type)
+		}
+	}
+	return types
 }
 
 func (se *ServiceEndpoint) isAlreadyRunning(sr contract.ServiceStartRequest) bool {
@@ -309,9 +359,9 @@ func AddRoutesForService(
 	serviceManager ServiceManager,
 	optionsParser map[string]services.ServiceOptionsParser,
 	proposalRepository proposalRepository,
-	tequilaApiClient *tequilapi_client.Client,
+	savesQUICCompanion bool,
 ) func(*gin.Engine) error {
-	serviceEndpoint := NewServiceEndpoint(serviceManager, optionsParser, proposalRepository, tequilaApiClient)
+	serviceEndpoint := NewServiceEndpoint(serviceManager, optionsParser, proposalRepository, savesQUICCompanion)
 
 	return func(e *gin.Engine) error {
 		g := e.Group("/services")

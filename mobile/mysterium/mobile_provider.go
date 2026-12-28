@@ -20,6 +20,7 @@ package mysterium
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/mysteriumnetwork/node/config"
@@ -65,31 +66,23 @@ func (mb *MobileNode) StartProvider() {
 	)
 	log.Info().Msgf("Unlocked identity: %v", providerID)
 
-	serviceTypes := strings.Split(config.Current.GetString(config.FlagActiveServices.Name), ",")
-	if len(serviceTypes) == 1 && serviceTypes[0] == "" {
-		serviceTypes = []string{}
-	}
-	stoppedServices := strings.Split(config.Current.GetString(config.FlagStoppedServices.Name), ",")
-	if len(stoppedServices) == 1 && stoppedServices[0] == "" {
-		stoppedServices = []string{}
-	}
-
-	if len(serviceTypes) == 0 {
-		if len(stoppedServices) > 0 {
-
-			// restore stopped service
-			serviceTypes = stoppedServices
-			stoppedServices = []string{}
-		} else {
-
-			// on the first run enable data scraping service
-			if config.Current.GetString(contract.TermsProviderAgreed) == "" {
-				serviceTypes = []string{scraping.ServiceType}
-			}
+	// On the first run this is the default, scraping. A saved empty list means that the user has switched everything off.
+	serviceTypes := services.SplitTypes(config.Current.GetString(config.FlagActiveServices.Name))
+	if _, ok := config.Current.GetUserConfig()[config.FlagStoppedServices.Name]; ok && len(serviceTypes) == 0 {
+		// Only earlier versions saved this setting. Their StopProvider moved the selection there, and lost it if nothing
+		// was running.
+		serviceTypes = services.SplitTypes(config.Current.GetString(config.FlagStoppedServices.Name))
+		if len(serviceTypes) == 0 && config.Current.GetString(contract.TermsProviderAgreed) == "" {
+			serviceTypes = []string{scraping.ServiceType}
 		}
 	}
+	// The node page can start and save monitoring, but it cannot be stopped, so it would run on while the provider is
+	// stopped. Left out only now, because a list that contains nothing else is not a lost selection.
+	serviceTypes = slices.DeleteFunc(serviceTypes, func(serviceType string) bool {
+		return serviceType == monitoring.ServiceType
+	})
 
-	setUserConfigRaw(config.FlagStoppedServices.Name, strings.Join(stoppedServices, ","))
+	config.Current.RemoveUser(config.FlagStoppedServices.Name)
 	setUserConfigRaw(config.FlagActiveServices.Name, strings.Join(serviceTypes, ","))
 	config.Current.SaveUserConfig()
 
@@ -108,10 +101,15 @@ func (mb *MobileNode) StartProvider() {
 		serviceOpts, err := services.GetStartOptions(serviceType)
 		if err != nil {
 			log.Error().Err(err).Msg("GetStartOptions failed")
-			return
+			continue
 		}
 
 		_, err = mb.servicesManager.Start(identity.Identity{Address: providerID}, serviceType, serviceOpts.AccessPolicyList, serviceOpts.TypeOptions)
+		if errors.Is(err, service.ErrUnsupportedServiceType) {
+			// It stays selected and must not keep the others from starting.
+			log.Error().Err(err).Msgf("Skipping service %q", serviceType)
+			continue
+		}
 		if err != nil {
 			log.Error().Err(err).Msg("servicesManager.Start failed")
 			return
@@ -119,43 +117,18 @@ func (mb *MobileNode) StartProvider() {
 	}
 }
 
-// StopProvider stops all provider services, started by StartProvider
+// StopProvider stops all provider services, started by StartProvider. They stay selected for the next StartProvider.
 func (mb *MobileNode) StopProvider() {
 	mb.providerMu.Lock()
 	defer mb.providerMu.Unlock()
 
-	haveActive := false
-	for _, srv := range mb.servicesManager.List(true) {
-		if srv.State() == servicestate.Running {
-			haveActive = true
-			break
+	for _, srv := range mb.servicesManager.List(false) {
+		// Go on after an error: monitoring, for example, cannot be stopped.
+		err := mb.servicesManager.Stop(srv.ID)
+		if err != nil && !errors.Is(err, service.ErrNoSuchInstance) {
+			log.Error().Err(err).Msg("servicesManager.Stop failed")
 		}
 	}
-
-	stoppedServices := strings.Split(config.Current.GetString(config.FlagStoppedServices.Name), ",")
-	if len(stoppedServices) == 1 && stoppedServices[0] == "" {
-		stoppedServices = []string{}
-	}
-
-	if haveActive {
-		stoppedServices = []string{}
-		for _, srv := range mb.servicesManager.List(true) {
-			if srv.State() != servicestate.Running {
-				continue
-			}
-
-			stoppedServices = append(stoppedServices, srv.Type)
-			err := mb.servicesManager.Stop(srv.ID)
-			if err != nil && !errors.Is(err, service.ErrNoSuchInstance) {
-				log.Error().Err(err).Msg("servicesManager.Stop failed")
-				return
-			}
-		}
-	}
-
-	setUserConfigRaw(config.FlagStoppedServices.Name, strings.Join(stoppedServices, ","))
-	setUserConfigRaw(config.FlagActiveServices.Name, "")
-	config.Current.SaveUserConfig()
 }
 
 // SetFlagLauncherVersion sets LauncherVersion flag value, which is reported to Prometheus
