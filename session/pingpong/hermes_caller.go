@@ -48,6 +48,9 @@ type HermesErrorResponse struct {
 
 // Error returns the associated error
 func (aer HermesErrorResponse) Error() string {
+	if aer.c == nil {
+		return aer.ErrorMessage
+	}
 	return aer.c.Error()
 }
 
@@ -332,9 +335,16 @@ func (ac *HermesCaller) GetConsumerData(chainID int64, id string, cacheTime time
 		return HermesUserInfo{}, fmt.Errorf("could not request consumer data from hermes: %w", err)
 	}
 
+	if len(resp) == 0 {
+		// Hermes answers with an error if it does not know the consumer, never with an empty list.
+		return HermesUserInfo{}, errors.New("hermes returned no consumer data")
+	}
+
 	data, ok := resp[chainID]
 	if !ok {
-		return HermesUserInfo{}, fmt.Errorf("could not get data for chain ID: %d", chainID)
+		err := fmt.Errorf("%w: %d", errHermesNoChainData, chainID)
+		ac.setCacheData(chainID, id, nil, err)
+		return HermesUserInfo{}, err
 	}
 
 	err = data.LatestPromise.isValid(id)
@@ -420,7 +430,7 @@ func (ac *HermesCaller) doRequest(req *http.Request, to any) error {
 	// parse error body
 	hermesError := HermesErrorResponse{}
 	if string(body) == "" {
-		hermesError.ErrorMessage = "Unknown error"
+		hermesError.ErrorMessage = fmt.Sprintf("Unknown error, HTTP status %d", resp.StatusCode)
 		return hermesError
 	}
 
@@ -438,6 +448,9 @@ func (ac *HermesCaller) getResponseFromCache(chainID int64, identity string, cac
 
 	cacheKey := getCacheKey(chainID, identity)
 	cachedResponse, ok := ac.cache.data[cacheKey]
+	if errors.Is(cachedResponse.err, errHermesNoChainData) && cacheDuration > noChainDataCacheTime {
+		cacheDuration = noChainDataCacheTime
+	}
 	if ok && cachedResponse.updatedAt.Add(cacheDuration).After(time.Now()) {
 		if cachedResponse.err != nil {
 			return HermesUserInfo{}, cachedResponse.err, true
@@ -578,6 +591,19 @@ var ErrHermesHashlockMissmatch = errors.New("hashlock missmatch")
 
 // ErrHermesNotFound occurs when a requested resource is not found
 var ErrHermesNotFound = errors.New("resource not found")
+
+// errHermesNoChainData occurs when hermes knows the consumer, but only on other chains.
+var errHermesNoChainData = errors.New("could not get data for chain ID")
+
+// noChainDataCacheTime limits how long errHermesNoChainData is cached. The record appears as soon
+// as the consumer uses the chain, so this is only for calls that follow each other.
+const noChainDataCacheTime = 5 * time.Second
+
+// isUnknownToHermes tells if hermes answered that it has no record of the consumer on the
+// requested chain, so the consumer has not promised anything there. No other error means that.
+func isUnknownToHermes(err error) bool {
+	return errors.Is(err, ErrHermesNotFound) || errors.Is(err, errHermesNoChainData)
+}
 
 // ErrTooManyRequests occurs when we call the reveal R or request promise errors asynchronously at the same time.
 var ErrTooManyRequests = errors.New("too many simultaneous requests")

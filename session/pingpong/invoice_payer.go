@@ -60,7 +60,7 @@ type PeerExchangeMessageSender interface {
 type consumerTotalsStorage interface {
 	Store(chainID int64, id identity.Identity, hermesID common.Address, amount *big.Int) error
 	Get(chainID int64, id identity.Identity, hermesID common.Address) (*big.Int, error)
-	Add(chainID int64, id identity.Identity, hermesID common.Address, amount *big.Int) error
+	CompareAndSwap(chainID int64, id identity.Identity, hermesID common.Address, old, amount *big.Int) (bool, error)
 }
 
 type timeTracker interface {
@@ -171,10 +171,6 @@ func (ip *InvoicePayer) Start() error {
 	}
 }
 
-func (ip *InvoicePayer) incrementGrandTotalPromised(amount big.Int) error {
-	return ip.deps.ConsumerTotalsStorage.Add(ip.chainID(), ip.deps.Identity, ip.deps.HermesAddress, &amount)
-}
-
 func (ip *InvoicePayer) isInvoiceOK(invoice crypto.Invoice) error {
 	if !strings.EqualFold(invoice.Provider, ip.deps.Peer.Address) {
 		return ErrWrongProvider
@@ -225,15 +221,12 @@ func estimateInvoiceTolerance(elapsed time.Duration, transferred DataTransferred
 	return durationComponent + avgSpeedComponent + consumerInvoiceBasicTolerance
 }
 
-func (ip *InvoicePayer) calculateAmountToPromise(invoice crypto.Invoice) (toPromise *big.Int, diff *big.Int, err error) {
-	diff = safeSub(invoice.AgreementTotal, ip.lastInvoice.AgreementTotal)
-	totalPromised, err := ip.deps.ConsumerTotalsStorage.Get(ip.chainID(), ip.deps.Identity, ip.deps.HermesAddress)
+func (ip *InvoicePayer) calculateAmountToPromise(invoice crypto.Invoice) (toPromise *big.Int, totalPromised *big.Int, err error) {
+	diff := safeSub(invoice.AgreementTotal, ip.lastInvoice.AgreementTotal)
+	totalPromised, err = ip.deps.ConsumerTotalsStorage.Get(ip.chainID(), ip.deps.Identity, ip.deps.HermesAddress)
 	if err != nil {
-		if err != ErrNotFound {
-			return new(big.Int), new(big.Int), fmt.Errorf("could not get previous grand total: %w", err)
-		}
-		log.Debug().Msg("No previous promised total, assuming 0")
-		totalPromised = new(big.Int)
+		// A missing total is not zero. It has not been loaded from Hermes, which rejects lower promises.
+		return new(big.Int), new(big.Int), fmt.Errorf("could not get previous grand total: %w", err)
 	}
 
 	// This is a new agreement, we need to take in the agreement total and just add it to total promised
@@ -244,22 +237,47 @@ func (ip *InvoicePayer) calculateAmountToPromise(invoice crypto.Invoice) (toProm
 	log.Debug().Msgf("Loaded previous state: already promised: %v", totalPromised)
 	log.Debug().Msgf("Incrementing promised amount by %v", diff)
 	amountToPromise := new(big.Int).Add(totalPromised, diff)
-	return amountToPromise, diff, nil
+	return amountToPromise, totalPromised, nil
 }
 
 func (ip *InvoicePayer) chainID() int64 {
 	return ip.deps.ChainID
 }
 
-func (ip *InvoicePayer) issueExchangeMessage(invoice crypto.Invoice) error {
-	amountToPromise, diff, err := ip.calculateAmountToPromise(invoice)
-	if err != nil {
-		return errors.Wrap(err, "could not calculate amount to promise")
-	}
+// promise signs a promise for the invoice and raises the grand total to its amount.
+func (ip *InvoicePayer) promise(invoice crypto.Invoice) (*crypto.ExchangeMessage, error) {
+	for {
+		amountToPromise, totalPromised, err := ip.calculateAmountToPromise(invoice)
+		if err != nil {
+			return nil, errors.Wrap(err, "could not calculate amount to promise")
+		}
 
-	msg, err := crypto.CreateExchangeMessage(ip.chainID(), invoice, amountToPromise, ip.channelAddress.Address, ip.deps.HermesAddress.Hex(), ip.deps.Ks, common.HexToAddress(ip.deps.Identity.Address))
+		msg, err := crypto.CreateExchangeMessage(ip.chainID(), invoice, amountToPromise, ip.channelAddress.Address, ip.deps.HermesAddress.Hex(), ip.deps.Ks, common.HexToAddress(ip.deps.Identity.Address))
+		if err != nil {
+			return nil, errors.Wrap(err, "could not create exchange message")
+		}
+
+		// TODO: we'd probably want to check if we have enough balance here
+		raised, err := ip.deps.ConsumerTotalsStorage.CompareAndSwap(ip.chainID(), ip.deps.Identity, ip.deps.HermesAddress, totalPromised, amountToPromise)
+		if err != nil {
+			return nil, errors.Wrap(err, "could not increment grand total")
+		}
+		if raised {
+			return msg, nil
+		}
+
+		// Another session or a balance update has raised the total meanwhile. Hermes would
+		// reject the signed amount, so it has to be calculated again.
+		log.Debug().Msg("Grand total has changed while signing a promise, will sign a new one")
+	}
+}
+
+func (ip *InvoicePayer) issueExchangeMessage(invoice crypto.Invoice) error {
+	// The total has to be raised before sending. Otherwise, it could be loaded from Hermes with
+	// this promise already in it, and the amount would be added a second time.
+	msg, err := ip.promise(invoice)
 	if err != nil {
-		return errors.Wrap(err, "could not create exchange message")
+		return err
 	}
 
 	err = ip.deps.PeerExchangeMessageSender.Send(*msg)
@@ -268,10 +286,7 @@ func (ip *InvoicePayer) issueExchangeMessage(invoice crypto.Invoice) error {
 	}
 
 	ip.publishInvoicePayedEvent(invoice)
-
-	// TODO: we'd probably want to check if we have enough balance here
-	err = ip.incrementGrandTotalPromised(*diff)
-	return errors.Wrap(err, "could not increment grand total")
+	return nil
 }
 
 func (ip *InvoicePayer) publishInvoicePayedEvent(invoice crypto.Invoice) {

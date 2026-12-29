@@ -442,6 +442,10 @@ func (di *Dependencies) shutdown() (err error) {
 		}
 	}
 
+	if di.ConsumerBalanceTracker != nil {
+		di.ConsumerBalanceTracker.Stop()
+	}
+
 	if di.ServicesManager != nil {
 		if err := di.ServicesManager.Kill(); err != nil {
 			errs = append(errs, err)

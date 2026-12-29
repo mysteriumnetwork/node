@@ -82,6 +82,8 @@ func (cts *ConsumerTotalsStorage) Store(chainID int64, id identity.Identity, her
 		}).Msg("tried to save a lower grand total amount")
 		return nil
 	}
+	// Hashing a promise writes to its amount, so do not share it.
+	amount = new(big.Int).Set(amount)
 	element.amount = amount
 
 	go cts.bus.Publish(event.AppTopicGrandTotalChanged, event.AppEventGrandTotalChanged{
@@ -112,41 +114,35 @@ func (cts *ConsumerTotalsStorage) Get(chainID int64, id identity.Identity, herme
 	return res, nil
 }
 
-// Add adds the given amount as promised for the given channel.
-func (cts *ConsumerTotalsStorage) Add(chainID int64, id identity.Identity, hermesID common.Address, amount *big.Int) error {
+// CompareAndSwap stores the new amount only if the stored one is still equal to old, and tells
+// if it did. The total has to be known: an unknown one would lose what was promised before.
+func (cts *ConsumerTotalsStorage) CompareAndSwap(chainID int64, id identity.Identity, hermesID common.Address, old, amount *big.Int) (bool, error) {
 	cts.createLock.Lock()
 	defer cts.createLock.Unlock()
 
-	key := cts.makeKey(chainID, id, hermesID)
-	_, ok := cts.data[key]
+	element, ok := cts.data[cts.makeKey(chainID, id, hermesID)]
 	if !ok {
-		_, ok := cts.data[key]
-		if !ok {
-			cts.data[key] = &ConsumerTotalElement{
-				amount: nil,
-			}
-		}
-	}
-	element, ok := cts.data[key]
-	if !ok {
-		return fmt.Errorf("key was not created properly")
+		return false, ErrNotFound
 	}
 	element.lock.Lock()
 	defer element.lock.Unlock()
-	oldAmount := element.amount
-	if oldAmount == nil {
-		oldAmount = big.NewInt(0)
+	if element.amount == nil {
+		return false, ErrNotFound
 	}
-	newAmount := new(big.Int).Add(oldAmount, amount)
-	element.amount = newAmount
+	if element.amount.Cmp(old) != 0 {
+		return false, nil
+	}
+	// Hashing a promise writes to its amount, so do not share it.
+	amount = new(big.Int).Set(amount)
+	element.amount = amount
 
 	go cts.bus.Publish(event.AppTopicGrandTotalChanged, event.AppEventGrandTotalChanged{
 		ChainID:    chainID,
-		Current:    newAmount,
+		Current:    amount,
 		HermesID:   hermesID,
 		ConsumerID: id,
 	})
-	return nil
+	return true, nil
 }
 
 func (cts *ConsumerTotalsStorage) makeKey(chainID int64, id identity.Identity, hermesID common.Address) string {

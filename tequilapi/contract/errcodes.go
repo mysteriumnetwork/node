@@ -61,11 +61,12 @@ const (
 
 	// Connection
 
-	ErrCodeConnectionAlreadyExists = "err_connection_already_exists"
-	ErrCodeConnectionCancelled     = "err_connection_cancelled"
-	ErrCodeConnect                 = "err_connect"
-	ErrCodeNoConnectionExists      = "err_no_connection_exists"
-	ErrCodeDisconnect              = "err_disconnect"
+	ErrCodeConnectionAlreadyExists         = "err_connection_already_exists"
+	ErrCodeConnectionCancelled             = "err_connection_cancelled"
+	ErrCodeConnectionPromisedAmountUnknown = "err_connection_promised_amount_unknown"
+	ErrCodeConnect                         = "err_connect"
+	ErrCodeNoConnectionExists              = "err_no_connection_exists"
+	ErrCodeDisconnect                      = "err_disconnect"
 
 	// Feedback
 

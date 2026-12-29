@@ -24,6 +24,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -177,6 +178,30 @@ func TestHermesGetConsumerData_Caches(t *testing.T) {
 
 	_, err = caller.GetConsumerData(defaultChainID, "0x74CbcbBfEd45D7836D270068116440521033EDc7", -time.Second)
 	assert.NotNil(t, err)
+}
+
+func TestHermesGetConsumerData_CachesMissingChainBriefly(t *testing.T) {
+	var requestCount atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount.Add(1)
+		_, _ = w.Write([]byte(mockConsumerDataResponse))
+	}))
+	defer server.Close()
+
+	const id, chainID = "0x74CbcbBfEd45D7836D270068116440521033EDc7", defaultChainID + 1
+	caller := NewHermesCaller(requests.NewHTTPClient("0.0.0.0", time.Second), server.URL)
+	for i := 0; i < 2; i++ {
+		_, err := caller.GetConsumerData(chainID, id, time.Minute)
+		assert.ErrorIs(t, err, errHermesNoChainData)
+	}
+	assert.EqualValues(t, 1, requestCount.Load())
+
+	cached := caller.cache.data[getCacheKey(chainID, id)]
+	cached.updatedAt = cached.updatedAt.Add(-2 * noChainDataCacheTime)
+	caller.cache.data[getCacheKey(chainID, id)] = cached
+	_, err := caller.GetConsumerData(chainID, id, time.Minute)
+	assert.ErrorIs(t, err, errHermesNoChainData)
+	assert.EqualValues(t, 2, requestCount.Load())
 }
 
 const defaultChainID = 1

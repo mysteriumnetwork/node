@@ -31,6 +31,9 @@ import (
 
 	"github.com/mysteriumnetwork/node/core/connection"
 	"github.com/mysteriumnetwork/node/core/node"
+	"github.com/mysteriumnetwork/node/eventbus"
+	"github.com/mysteriumnetwork/node/identity"
+	"github.com/mysteriumnetwork/node/session/pingpong"
 	"github.com/mysteriumnetwork/node/tequilapi"
 )
 
@@ -133,4 +136,14 @@ func TestShutdownCleansUpOnce(t *testing.T) {
 		assert.ErrorIs(t, <-results, sessions.err)
 	}
 	assert.Empty(t, closing, "the cleanup must not run again")
+}
+
+func TestShutdownStopsConsumerBalanceTracker(t *testing.T) {
+	bus := eventbus.New()
+	tracker := pingpong.NewConsumerBalanceTracker(bus, nil, pingpong.NewConsumerTotalsStorage(bus), nil, nil, nil, nil, nil, pingpong.ConsumerBalanceTrackerConfig{})
+
+	require.NoError(t, (&Dependencies{ConsumerBalanceTracker: tracker}).Shutdown())
+
+	assert.NotPanics(t, func() { tracker.ForceBalanceUpdate(1, identity.FromAddress(testIdentity)) },
+		"a running tracker uses its dependencies, which are missing here")
 }
