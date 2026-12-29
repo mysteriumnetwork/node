@@ -334,9 +334,10 @@ func Test_InvoicePayer_BubblesErrors(t *testing.T) {
 
 func TestInvoicePayer_isInvoiceOK(t *testing.T) {
 	type fields struct {
-		peer        identity.Identity
-		timeTracker timeTracker
-		price       market.Price
+		peer            identity.Identity
+		timeTracker     timeTracker
+		price           market.Price
+		sessionPromised *big.Int
 	}
 	tests := []struct {
 		name    string
@@ -388,15 +389,69 @@ func TestInvoicePayer_isInvoiceOK(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "errors on too large session total",
+			fields: fields{
+				peer: identity.FromAddress("0x441Da57A51e42DAB7Daf55909Af93A9b00eEF23C"),
+				timeTracker: &mockTimeTracker{
+					timeToReturn: time.Minute,
+				},
+				price:           *market.NewPrice(6000000, 0),
+				sessionPromised: big.NewInt(100000),
+			},
+			invoice: crypto.Invoice{
+				TransactorFee:  big.NewInt(0),
+				AgreementID:    big.NewInt(1),
+				AgreementTotal: big.NewInt(100000),
+				Provider:       "0x441Da57A51e42DAB7Daf55909Af93A9b00eEF23C",
+			},
+			wantErr: true,
+		},
+		{
+			name: "accepts proper session total",
+			fields: fields{
+				peer: identity.FromAddress("0x441Da57A51e42DAB7Daf55909Af93A9b00eEF23C"),
+				timeTracker: &mockTimeTracker{
+					timeToReturn: time.Minute,
+				},
+				price:           *market.NewPrice(6000000, 0),
+				sessionPromised: big.NewInt(50000),
+			},
+			invoice: crypto.Invoice{
+				TransactorFee:  big.NewInt(0),
+				AgreementID:    big.NewInt(1),
+				AgreementTotal: big.NewInt(50000),
+				Provider:       "0x441Da57A51e42DAB7Daf55909Af93A9b00eEF23C",
+			},
+			wantErr: false,
+		},
+		{
+			name: "errors on invalid amount",
+			fields: fields{
+				peer: identity.FromAddress("0x441Da57A51e42DAB7Daf55909Af93A9b00eEF23C"),
+				timeTracker: &mockTimeTracker{
+					timeToReturn: time.Minute,
+				},
+				price: *market.NewPrice(6000000, 0),
+			},
+			invoice: crypto.Invoice{
+				TransactorFee:  big.NewInt(1),
+				AgreementID:    big.NewInt(1),
+				AgreementTotal: big.NewInt(100000),
+				Provider:       "0x441Da57A51e42DAB7Daf55909Af93A9b00eEF23C",
+			},
+			wantErr: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			emt := &InvoicePayer{
-				deps: InvoicePayerDeps{
-					TimeTracker: tt.fields.timeTracker,
-					AgreedPrice: tt.fields.price,
-					Peer:        tt.fields.peer,
-				},
+			emt := NewInvoicePayer(InvoicePayerDeps{
+				TimeTracker: tt.fields.timeTracker,
+				AgreedPrice: tt.fields.price,
+				Peer:        tt.fields.peer,
+			})
+			if tt.fields.sessionPromised != nil {
+				emt.sessionPromised = tt.fields.sessionPromised
 			}
 			if err := emt.isInvoiceOK(tt.invoice); (err != nil) != tt.wantErr {
 				t.Errorf("InvoicePayer.isInvoiceOK() error = %v, wantErr %v", err, tt.wantErr)
