@@ -652,8 +652,12 @@ func TestInvoicePayer_issueExchangeMessage_publishesEvents(t *testing.T) {
 	})
 	assert.NoError(t, err)
 
-	ev := <-mp.publicationChan
-	assert.Equal(t, event.AppTopicInvoicePaid, ev.name)
+	// The total is published in the background, so the events have no fixed order.
+	published := make(map[string]interface{})
+	for i := 0; i < 2; i++ {
+		ev := <-mp.publicationChan
+		published[ev.name] = ev.value
+	}
 	assert.EqualValues(t, event.AppEventInvoicePaid{
 		ConsumerID: emt.deps.Identity,
 		Invoice: crypto.Invoice{
@@ -663,16 +667,59 @@ func TestInvoicePayer_issueExchangeMessage_publishesEvents(t *testing.T) {
 			Hashlock:       "0x441Da57A51e42DAB7Daf55909Af93A9b00eEF23C",
 		},
 		SessionID: emt.deps.SessionID,
-	}, ev.value)
-
-	ev = <-mp.publicationChan
-	assert.Equal(t, event.AppTopicGrandTotalChanged, ev.name)
+	}, published[event.AppTopicInvoicePaid])
 	assert.EqualValues(t, event.AppEventGrandTotalChanged{
 		ChainID:    1,
 		ConsumerID: emt.deps.Identity,
 		Current:    big.NewInt(5),
-	}, ev.value)
+	}, published[event.AppTopicGrandTotalChanged])
 }
+
+// Hermes may know about the promise as soon as it is sent. If the total was loaded from there
+// before the payer has raised it, the amount would count twice.
+func TestInvoicePayer_issueExchangeMessage_raisesTotalBeforeSending(t *testing.T) {
+	ks := identity.NewMockKeystore()
+	acc, err := ks.NewAccount("")
+	assert.NoError(t, err)
+	assert.NoError(t, ks.Unlock(acc, ""))
+
+	consumer := identity.FromAddress(acc.Address.Hex())
+	totals := NewConsumerTotalsStorage(eventbus.New())
+	assert.NoError(t, totals.Store(1, consumer, common.Address{}, big.NewInt(100)))
+
+	sent := false
+	payer := &InvoicePayer{
+		deps: InvoicePayerDeps{
+			PeerExchangeMessageSender: exchangeMessageSenderFunc(func(msg crypto.ExchangeMessage) error {
+				sent = true
+				assert.EqualValues(t, 115, msg.Promise.Amount.Int64())
+				return totals.Store(1, consumer, common.Address{}, msg.Promise.Amount)
+			}),
+			ConsumerTotalsStorage: totals,
+			Ks:                    ks,
+			EventBus:              mocks.NewEventBus(),
+			Identity:              consumer,
+			ChainID:               1,
+		},
+		lastInvoice: crypto.Invoice{AgreementID: new(big.Int), AgreementTotal: new(big.Int), TransactorFee: new(big.Int)},
+	}
+
+	assert.NoError(t, payer.issueExchangeMessage(crypto.Invoice{
+		AgreementTotal: big.NewInt(15),
+		AgreementID:    new(big.Int),
+		TransactorFee:  new(big.Int),
+		Hashlock:       "0x441Da57A51e42DAB7Daf55909Af93A9b00eEF23C",
+	}))
+
+	assert.True(t, sent)
+	total, err := totals.Get(1, consumer, common.Address{})
+	assert.NoError(t, err)
+	assert.EqualValues(t, 115, total.Int64())
+}
+
+type exchangeMessageSenderFunc func(crypto.ExchangeMessage) error
+
+func (f exchangeMessageSenderFunc) Send(msg crypto.ExchangeMessage) error { return f(msg) }
 
 func TestInvoicePayer_issueExchangeMessage(t *testing.T) {
 	ks := identity.NewMockKeystore()

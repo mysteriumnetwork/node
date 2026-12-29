@@ -159,6 +159,8 @@ type consumerBalanceChecker interface {
 
 var errBalanceNotOffchain = errors.New("balance is not offchain, can't use hermes to check")
 
+var errTrackerStopped = errors.New("consumer balance tracker is stopped")
+
 // Subscribe subscribes the consumer balance tracker to relevant events
 func (cbt *ConsumerBalanceTracker) Subscribe(bus eventbus.Subscriber) error {
 	err := bus.SubscribeAsync(registry.AppTopicIdentityRegistration, cbt.handleRegistrationEvent)
@@ -343,17 +345,14 @@ func (cbt *ConsumerBalanceTracker) lifetimeBCSync(chainID int64, id identity.Ide
 }
 
 func (cbt *ConsumerBalanceTracker) startJob(chainID int64, id identity.Identity, timeout, frequency time.Duration) {
-	job, exists := cbt.balanceSyncer.PeriodiclySyncBalance(
+	// If the job was already running, this is its replacement, which has to be stopped as well.
+	job, _ := cbt.balanceSyncer.PeriodiclySyncBalance(
 		cbt.formJobSyncKey(chainID, id, timeout, frequency),
 		func(stop <-chan struct{}) {
 			cbt.periodicSync(stop, chainID, id, frequency)
 		},
 		timeout,
 	)
-
-	if exists {
-		return
-	}
 
 	go func() {
 		select {
@@ -377,6 +376,8 @@ func (cbt *ConsumerBalanceTracker) periodicSync(stop <-chan struct{}, chainID in
 	}
 }
 
+// alignWithHermes raises the grand total if Hermes knows about a higher one. If the identity is
+// offchain, it also updates the balance and returns it.
 func (cbt *ConsumerBalanceTracker) alignWithHermes(chainID int64, id identity.Identity) (*big.Int, error) {
 	var boff backoff.BackOff
 	eback := backoff.NewExponentialBackOff()
@@ -398,7 +399,7 @@ func (cbt *ConsumerBalanceTracker) alignWithHermes(chainID int64, id identity.Id
 	boff = backoff.WithContext(boff, ctx)
 	balance := cbt.GetBalance(chainID, id)
 	alignBalance := func() error {
-		consumer, err := cbt.consumerInfoGetter.GetConsumerData(chainID, id.Address, 5*time.Second)
+		consumer, err := cbt.getConsumerInfo(chainID, id, 5*time.Second)
 		if err != nil {
 			var syntax *json.SyntaxError
 			if errors.As(err, &syntax) {
@@ -407,37 +408,35 @@ func (cbt *ConsumerBalanceTracker) alignWithHermes(chainID int64, id identity.Id
 				return err
 			}
 
-			if isUnknownToHermes(err) {
-				// Hermes doesn't know about this identity meaning it's not offchain. Cancel.
-				cancel()
-				return errBalanceNotOffchain
-			}
-
 			return err
 		}
+
+		promised, grandTotal, err := cbt.raiseGrandTotal(consumer, chainID, id)
 		if !consumer.IsOffchain {
-			// Hermes knows about this identity, but it's not offchain. Cancel.
+			// Hermes is not needed for the balance of this identity. Cancel.
 			cancel()
+			if err != nil {
+				log.Warn().Err(err).Msg("could not take over the promised amount from hermes")
+			}
 			return errBalanceNotOffchain
 		}
-
-		promised, err := cbt.promisedAmount(consumer, chainID, id)
 		if err != nil {
 			return err
 		}
 
 		previous, _ := cbt.getBalance(chainID, id)
 		cbt.setBalance(chainID, id, ConsumerBalance{
-			BCBalance:          consumer.Balance,
-			BCSettled:          consumer.Settled,
-			GrandTotalPromised: promised,
+			BCBalance: consumer.Balance,
+			// Hermes has already subtracted everything that it knows to be promised.
+			BCSettled:          promised,
+			GrandTotalPromised: grandTotal,
 			IsOffchain:         true,
 			LastOffchainSync:   time.Now().UTC(),
 		})
 
 		currentBalance, _ := cbt.getBalance(chainID, id)
 		go cbt.publishChangeEvent(id, previous.GetBalance(), currentBalance.GetBalance())
-		balance = consumer.Balance
+		balance = currentBalance.GetBalance()
 		return nil
 	}
 
@@ -508,12 +507,9 @@ func (cbt *ConsumerBalanceTracker) ForceBalanceUpdate(chainID int64, id identity
 		}
 		if !errors.Is(err, errBalanceNotOffchain) && fallback.IsOffchain {
 			log.Warn().Msg("offchain sync failed but found a cache entry, will return that")
-			return fallback.BCBalance
+			return fallback.GetBalance()
 		}
 	} else {
-		if _, err := cbt.grandTotalPromised(chainID, id); err != nil {
-			log.Error().Err(err).Msg("Could not get consumer grand total promised")
-		}
 		return balance
 	}
 
@@ -788,26 +784,68 @@ func (cbt *ConsumerBalanceTracker) fetchGrandTotal(chainID int64, id identity.Id
 	case cbt.grandTotalLoadSlots <- struct{}{}:
 		defer func() { <-cbt.grandTotalLoadSlots }()
 	case <-cbt.stop:
-		return errors.New("node is stopping")
+		return errTrackerStopped
 	}
 
-	data, err := cbt.consumerInfoGetter.GetConsumerData(chainID, id.Address, time.Minute)
+	// The identity may have promised more on another node since the last answer was cached.
+	data, err := cbt.getConsumerInfo(chainID, id, 0)
 	if err != nil {
-		if !isUnknownToHermes(err) {
-			return err
-		}
-		log.Debug().Msg("Hermes has no previous promise, grand total is zero")
-		data = HermesUserInfo{}
+		return err
 	}
 
-	promised, err := cbt.promisedAmount(data, chainID, id)
+	promised, _, err := cbt.raiseGrandTotal(data, chainID, id)
 	if err != nil {
 		return err
 	}
 
 	log.Debug().Msgf("Loaded hermes state: already promised: %v", promised)
+	return nil
+}
 
-	return cbt.consumerGrandTotalsStorage.Store(chainID, id, hermesID, promised)
+// getConsumerInfo asks Hermes about the identity. The result is empty if Hermes has no record of it.
+func (cbt *ConsumerBalanceTracker) getConsumerInfo(chainID int64, id identity.Identity, cacheTime time.Duration) (HermesUserInfo, error) {
+	data, err := cbt.consumerInfoGetter.GetConsumerData(chainID, id.Address, cacheTime)
+	if isUnknownToHermes(err) {
+		return HermesUserInfo{}, nil
+	}
+
+	return data, err
+}
+
+// raiseGrandTotal raises the grand total to the amount that is promised according to Hermes and
+// returns both. A higher total stays: the latest promise may still be on its way to Hermes.
+func (cbt *ConsumerBalanceTracker) raiseGrandTotal(data HermesUserInfo, chainID int64, id identity.Identity) (promised, grandTotal *big.Int, err error) {
+	promised, err = cbt.promisedAmount(data, chainID, id)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	hermes, err := cbt.addressProvider.GetActiveHermes(chainID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("could not get active hermes address: %w", err)
+	}
+
+	// The answer may have arrived after the node has stopped.
+	select {
+	case <-cbt.stop:
+		return nil, nil, errTrackerStopped
+	default:
+	}
+
+	grandTotal, err = cbt.consumerGrandTotalsStorage.Get(chainID, id, hermes)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, nil, err
+	}
+	if err == nil && grandTotal.Cmp(promised) >= 0 {
+		return promised, grandTotal, nil
+	}
+
+	if err := cbt.consumerGrandTotalsStorage.Store(chainID, id, hermes, promised); err != nil {
+		return nil, nil, err
+	}
+
+	grandTotal, err = cbt.consumerGrandTotalsStorage.Get(chainID, id, hermes)
+	return promised, grandTotal, err
 }
 
 // promisedAmount returns the amount that the identity has promised according to Hermes.
@@ -958,7 +996,8 @@ func isSettledBiggerThanPromised(settled, promised *big.Int) bool {
 
 // ConsumerBalance represents the consumer balance
 type ConsumerBalance struct {
-	BCBalance          *big.Int
+	BCBalance *big.Int
+	// BCSettled is the part of GrandTotalPromised that BCBalance does not contain any more.
 	BCSettled          *big.Int
 	GrandTotalPromised *big.Int
 
@@ -986,6 +1025,6 @@ func (cb ConsumerBalance) OffchainNeedsSync() bool {
 
 // GetBalance returns the current balance
 func (cb ConsumerBalance) GetBalance() *big.Int {
-	// Balance (to spend) = BCBalance - (hermesPromised - BCSettled)
+	// Balance (to spend) = BCBalance - (GrandTotalPromised - BCSettled)
 	return safeSub(cb.BCBalance, safeSub(cb.GrandTotalPromised, cb.BCSettled))
 }

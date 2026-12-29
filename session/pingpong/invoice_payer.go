@@ -259,16 +259,21 @@ func (ip *InvoicePayer) issueExchangeMessage(invoice crypto.Invoice) error {
 		return errors.Wrap(err, "could not create exchange message")
 	}
 
+	// TODO: we'd probably want to check if we have enough balance here
+	// This has to come before sending. Otherwise, the total could be loaded from Hermes with
+	// this promise already in it, and the amount would be added a second time.
+	err = ip.incrementGrandTotalPromised(*diff)
+	if err != nil {
+		return errors.Wrap(err, "could not increment grand total")
+	}
+
 	err = ip.deps.PeerExchangeMessageSender.Send(*msg)
 	if err != nil {
 		log.Warn().Err(err).Msg("Failed to send exchange message")
 	}
 
 	ip.publishInvoicePayedEvent(invoice)
-
-	// TODO: we'd probably want to check if we have enough balance here
-	err = ip.incrementGrandTotalPromised(*diff)
-	return errors.Wrap(err, "could not increment grand total")
+	return nil
 }
 
 func (ip *InvoicePayer) publishInvoicePayedEvent(invoice crypto.Invoice) {

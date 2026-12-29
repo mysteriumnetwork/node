@@ -199,6 +199,36 @@ func TestGrandTotal_StopsRetryingWhenNodeStops(t *testing.T) {
 	assertGrandTotalUnknown(t, totals)
 }
 
+func TestGrandTotal_IgnoresAnswerAfterStop(t *testing.T) {
+	hermes := &fakeHermes{info: hermesAnswers[0].info, block: make(chan struct{})}
+	tracker, totals, _ := newGrandTotalTestTracker(t, hermes)
+
+	done := make(chan error, 1)
+	go func() { done <- tracker.fetchGrandTotal(1, testConsumer, testHermes) }()
+	assert.Eventually(t, func() bool { return hermes.callCount() == 1 }, defaultWaitTime, time.Millisecond)
+
+	tracker.Stop()
+	close(hermes.block)
+
+	assert.ErrorIs(t, waitForResult(done), errTrackerStopped)
+	assertGrandTotalUnknown(t, totals)
+}
+
+func TestConsumerBalanceTracker_StopEndsRestartedSync(t *testing.T) {
+	tracker, _, _ := newGrandTotalTestTracker(t, &fakeHermes{})
+	tracker.startJob(1, testConsumer, time.Hour, time.Hour)
+	tracker.startJob(1, testConsumer, time.Hour, time.Hour)
+
+	tracker.Stop()
+
+	job := tracker.balanceSyncer.jobs[tracker.formJobSyncKey(1, testConsumer, time.Hour, time.Hour)]
+	select {
+	case <-job.Done():
+	case <-time.After(defaultWaitTime):
+		t.Error("the sync is still running")
+	}
+}
+
 func TestGrandTotal_UnlockRefreshesKnownTotal(t *testing.T) {
 	for _, tt := range []struct {
 		name            string
@@ -223,6 +253,44 @@ func TestGrandTotal_UnlockRefreshesKnownTotal(t *testing.T) {
 			hermes.answer(hermesAnswers[0].info, nil)
 			assert.NoError(t, waitForResult(done))
 			assertGrandTotal(t, totals, tt.expected)
+		})
+	}
+}
+
+func TestGrandTotal_UnlockDoesNotUseCachedAnswer(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		status int
+		answer string
+	}{
+		{name: "unknown to Hermes", status: http.StatusBadRequest, answer: `{"cause": "resource not found"}`},
+		{name: "unknown to Hermes on this chain", status: http.StatusOK, answer: `{"2": {}}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var promisedElsewhere atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if promisedElsewhere.Load() {
+					_, _ = w.Write([]byte(mockConsumerDataResponse))
+					return
+				}
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.answer))
+			}))
+			defer server.Close()
+
+			consumer := identity.FromAddress("0x74CbcbBfEd45D7836D270068116440521033EDc7")
+			tracker, totals, _ := newGrandTotalTestTracker(t, NewHermesCaller(requests.NewHTTPClient("0.0.0.0", time.Second), server.URL))
+			tracker.ForceBalanceUpdate(1, consumer)
+			total, err := totals.Get(1, consumer, testHermes)
+			assert.NoError(t, err)
+			assert.Zero(t, total.Sign())
+
+			promisedElsewhere.Store(true)
+			tracker.handleUnlockEvent(identity.AppEventIdentityUnlock{ChainID: 1, ID: consumer})
+
+			total, err = totals.Get(1, consumer, testHermes)
+			assert.NoError(t, err)
+			assert.EqualValues(t, 1077, total.Int64())
 		})
 	}
 }
@@ -348,6 +416,52 @@ func TestGrandTotal_ForceBalanceUpdateKeepsKnownTotal(t *testing.T) {
 	// Hermes can be behind: the latest promise may still be on its way.
 	assert.Equal(t, int64(600), tracker.ForceBalanceUpdate(1, testConsumer).Int64())
 	assertGrandTotal(t, totals, 400)
+}
+
+func TestGrandTotal_ForceBalanceUpdateRaisesKnownTotal(t *testing.T) {
+	for _, tt := range hermesAnswers[:2] {
+		t.Run(tt.name, func(t *testing.T) {
+			hermes := &fakeHermes{err: ErrHermesNotFound}
+			tracker, totals, _ := newGrandTotalTestTracker(t, hermes)
+			tracker.ForceBalanceUpdate(1, testConsumer)
+			assertGrandTotal(t, totals, 0)
+
+			hermes.answer(tt.info, nil)
+			assert.Equal(t, tt.expectedBalance, tracker.ForceBalanceUpdate(1, testConsumer).Int64())
+			assertGrandTotal(t, totals, tt.expectedTotal)
+		})
+	}
+}
+
+func TestConsumerBalanceTracker_OffchainBalance(t *testing.T) {
+	// The balance that Hermes reports does not contain the 300 that it knows to be promised.
+	for _, tt := range []struct {
+		name                     string
+		settled, known, expected int64
+	}{
+		{name: "everything settled", settled: 300, known: 300, expected: 500},
+		{name: "promise on its way to Hermes", settled: 300, known: 400, expected: 400},
+		{name: "unsettled promise is not subtracted twice", settled: 100, known: 300, expected: 500},
+		{name: "both", settled: 100, known: 400, expected: 400},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			hermes := &fakeHermes{info: HermesUserInfo{
+				IsOffchain:    true,
+				Balance:       big.NewInt(500),
+				Settled:       big.NewInt(tt.settled),
+				LatestPromise: LatestPromise{Amount: big.NewInt(300)},
+			}}
+			tracker, totals, _ := newGrandTotalTestTracker(t, hermes)
+			assert.NoError(t, totals.Store(1, testConsumer, testHermes, big.NewInt(tt.known)))
+
+			assert.Equal(t, tt.expected, tracker.ForceBalanceUpdate(1, testConsumer).Int64())
+			assert.Equal(t, tt.expected, tracker.GetBalance(1, testConsumer).Int64())
+
+			// Without Hermes, it is the last known balance.
+			hermes.answer(HermesUserInfo{}, errHermesDown)
+			assert.Equal(t, tt.expected, tracker.ForceBalanceUpdate(1, testConsumer).Int64())
+		})
+	}
 }
 
 func TestEnsureGrandTotal(t *testing.T) {

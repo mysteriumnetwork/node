@@ -445,6 +445,9 @@ func (ac *HermesCaller) getResponseFromCache(chainID int64, identity string, cac
 
 	cacheKey := getCacheKey(chainID, identity)
 	cachedResponse, ok := ac.cache.data[cacheKey]
+	if errors.Is(cachedResponse.err, errHermesNoChainData) && cacheDuration > noChainDataCacheTime {
+		cacheDuration = noChainDataCacheTime
+	}
 	if ok && cachedResponse.updatedAt.Add(cacheDuration).After(time.Now()) {
 		if cachedResponse.err != nil {
 			return HermesUserInfo{}, cachedResponse.err, true
@@ -588,6 +591,10 @@ var ErrHermesNotFound = errors.New("resource not found")
 
 // errHermesNoChainData occurs when hermes knows the consumer, but only on other chains.
 var errHermesNoChainData = errors.New("could not get data for chain ID")
+
+// noChainDataCacheTime limits how long errHermesNoChainData is cached. The record appears as soon
+// as the consumer uses the chain, so this is only for calls that follow each other.
+const noChainDataCacheTime = 5 * time.Second
 
 // isUnknownToHermes tells if hermes answered that it has no record of the consumer on the
 // requested chain, so the consumer has not promised anything there. No other error means that.
