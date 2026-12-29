@@ -35,10 +35,12 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/stretchr/testify/assert"
 
+	"github.com/mysteriumnetwork/node/config"
 	"github.com/mysteriumnetwork/node/eventbus"
 	"github.com/mysteriumnetwork/node/identity"
 	"github.com/mysteriumnetwork/node/identity/registry"
 	"github.com/mysteriumnetwork/node/requests"
+	"github.com/mysteriumnetwork/node/session/pingpong/event"
 	"github.com/mysteriumnetwork/payments/client"
 )
 
@@ -599,6 +601,90 @@ func TestConsumerBalanceTracker_OffchainBalance(t *testing.T) {
 			hermes.answer(HermesUserInfo{}, errHermesDown)
 			assert.Equal(t, tt.expected, tracker.ForceBalanceUpdate(1, testConsumer).Int64())
 		})
+	}
+}
+
+func TestConsumerBalanceTracker_OlderTotalDoesNotReplaceNewerOne(t *testing.T) {
+	totalChanged := func(total int64) event.AppEventGrandTotalChanged {
+		return event.AppEventGrandTotalChanged{ChainID: 1, ConsumerID: testConsumer, HermesID: testHermes, Current: big.NewInt(total)}
+	}
+
+	t.Run("delayed event", func(t *testing.T) {
+		tracker, _, _ := newGrandTotalTestTracker(t, &fakeHermes{info: hermesAnswers[0].info})
+		assert.EqualValues(t, 700, tracker.ForceBalanceUpdate(1, testConsumer).Int64())
+
+		tracker.handleGrandTotalChanged(totalChanged(115))
+		assert.EqualValues(t, 700, tracker.GetBalance(1, testConsumer).Int64())
+
+		tracker.handleGrandTotalChanged(totalChanged(400))
+		assert.EqualValues(t, 600, tracker.GetBalance(1, testConsumer).Int64())
+	})
+
+	// Without this, an off-chain balance is always expired and every payment updates it.
+	config.Current.SetDefault(config.FlagOffchainBalanceExpiration.Name, config.FlagOffchainBalanceExpiration.Value)
+	defer config.Current.SetDefault(config.FlagOffchainBalanceExpiration.Name, time.Duration(0))
+
+	for _, tt := range hermesAnswers[:2] {
+		t.Run("payment during a balance update, "+tt.name, func(t *testing.T) {
+			tracker, totals, _ := newGrandTotalTestTracker(t, &fakeHermes{info: tt.info})
+			assert.Equal(t, tt.expectedBalance, tracker.ForceBalanceUpdate(1, testConsumer).Int64())
+
+			// Every time the update has read the total, somebody pays.
+			total := tt.expectedTotal
+			tracker.consumerGrandTotalsStorage = &hookedTotals{consumerTotalsStorage: totals, afterGet: func() {
+				total += 15
+				assert.NoError(t, totals.Store(1, testConsumer, testHermes, big.NewInt(total)))
+				tracker.handleGrandTotalChanged(totalChanged(total))
+			}}
+
+			updated := tracker.ForceBalanceUpdate(1, testConsumer).Int64()
+
+			assert.Greater(t, total, tt.expectedTotal)
+			assert.Equal(t, tt.expectedBalance-(total-tt.expectedTotal), updated)
+			assert.Equal(t, updated, tracker.GetBalance(1, testConsumer).Int64())
+		})
+	}
+}
+
+type hookedTotals struct {
+	consumerTotalsStorage
+	afterGet func()
+}
+
+func (h *hookedTotals) Get(chainID int64, id identity.Identity, hermesID common.Address) (*big.Int, error) {
+	defer h.afterGet()
+	return h.consumerTotalsStorage.Get(chainID, id, hermesID)
+}
+
+func TestConsumerBalanceTracker_ParallelPaymentsAndTopUps(t *testing.T) {
+	const rounds, payments = 100, 5
+	for round := 0; round < rounds; round++ {
+		tracker, totals, bus := newGrandTotalTestTracker(t, &fakeHermes{info: hermesAnswers[0].info})
+		chain := &fakeChain{}
+		chain.balance.Store(1000)
+		tracker.consumerBalanceChecker = chain
+		tracker.ForceBalanceUpdate(1, testConsumer)
+		assert.NoError(t, tracker.Subscribe(bus))
+
+		var wg sync.WaitGroup
+		for i := 1; i <= payments; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				assert.NoError(t, totals.Store(1, testConsumer, testHermes, big.NewInt(300+int64(i)*15)))
+			}()
+		}
+		chain.balance.Store(2000)
+		tracker.ForceBalanceUpdate(1, testConsumer)
+		wg.Wait()
+
+		expected := int64(2000 - 300 - payments*15)
+		if !assert.Eventually(t, func() bool { return tracker.GetBalance(1, testConsumer).Int64() == expected }, defaultWaitTime, time.Millisecond) {
+			return
+		}
+		// Events that are still on their way must not change it any more.
+		time.Sleep(time.Millisecond)
+		assert.Equal(t, expected, tracker.GetBalance(1, testConsumer).Int64())
 	}
 }
 

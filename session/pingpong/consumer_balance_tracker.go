@@ -433,7 +433,7 @@ func (cbt *ConsumerBalanceTracker) alignWithHermes(chainID int64, id identity.Id
 		}
 
 		previous, _ := cbt.getBalance(chainID, id)
-		cbt.setBalance(chainID, id, ConsumerBalance{
+		cbt.setChannelBalance(chainID, id, ConsumerBalance{
 			BCBalance: consumer.Balance,
 			// Hermes has already subtracted everything that it knows to be promised.
 			BCSettled:          promised,
@@ -557,7 +557,7 @@ func (cbt *ConsumerBalanceTracker) ForceBalanceUpdate(chainID int64, id identity
 		before = v.GetBalance()
 	}
 
-	cbt.setBalance(chainID, id, ConsumerBalance{
+	cbt.setChannelBalance(chainID, id, ConsumerBalance{
 		BCBalance:          cc.Balance,
 		BCSettled:          cc.Settled,
 		GrandTotalPromised: grandTotal,
@@ -925,6 +925,41 @@ func (cbt *ConsumerBalanceTracker) setBalance(chainID int64, id identity.Identit
 	cbt.balances.valuesMap[newBalanceKey(chainID, id)] = balance
 }
 
+// setChannelBalance is setBalance for an identity that has a channel. The grand total may have
+// been raised after it was read for this balance, so it never replaces a higher one.
+func (cbt *ConsumerBalanceTracker) setChannelBalance(chainID int64, id identity.Identity, balance ConsumerBalance) {
+	cbt.balances.Lock()
+	defer cbt.balances.Unlock()
+
+	if cbt.isStopped() {
+		return
+	}
+
+	key := newBalanceKey(chainID, id)
+	if known, ok := cbt.balances.valuesMap[key]; ok && known.GrandTotalPromised.Cmp(balance.GrandTotalPromised) > 0 {
+		balance.GrandTotalPromised = known.GrandTotalPromised
+	}
+	cbt.balances.valuesMap[key] = balance
+}
+
+// raiseBalanceGrandTotal changes only the grand total of a known balance, and only to a higher one.
+func (cbt *ConsumerBalanceTracker) raiseBalanceGrandTotal(chainID int64, id identity.Identity, grandTotal *big.Int) (before, after *big.Int) {
+	cbt.balances.Lock()
+	defer cbt.balances.Unlock()
+
+	key := newBalanceKey(chainID, id)
+	balance, ok := cbt.balances.valuesMap[key]
+	if !ok || cbt.isStopped() || balance.GrandTotalPromised.Cmp(grandTotal) >= 0 {
+		return nil, nil
+	}
+
+	before = balance.GetBalance()
+	balance.GrandTotalPromised = grandTotal
+	cbt.balances.valuesMap[key] = balance
+
+	return before, balance.GetBalance()
+}
+
 func (cbt *ConsumerBalanceTracker) getTransactorBounty(chainID int64, id identity.Identity) (*big.Int, bool) {
 	cbt.transactorBounties.Lock()
 	defer cbt.transactorBounties.Unlock()
@@ -957,12 +992,9 @@ func (cbt *ConsumerBalanceTracker) updateGrandTotal(chainID int64, id identity.I
 		return
 	}
 
-	before := b.BCBalance
-	b.GrandTotalPromised = current
-	cbt.setBalance(chainID, id, b)
-
-	after, _ := cbt.getBalance(chainID, id)
-	go cbt.publishChangeEvent(id, before, after.GetBalance())
+	// The events are published in the background, so an older one can arrive last.
+	before, after := cbt.raiseBalanceGrandTotal(chainID, id, current)
+	go cbt.publishChangeEvent(id, before, after)
 }
 
 // identityRegistrationStatus returns the registration status of a given identity.
