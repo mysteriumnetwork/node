@@ -214,6 +214,63 @@ func TestGrandTotal_IgnoresAnswerAfterStop(t *testing.T) {
 	assertGrandTotalUnknown(t, totals)
 }
 
+func TestConsumerBalanceTracker_StopEndsBalanceUpdate(t *testing.T) {
+	newTracker := func(t *testing.T, hermes *fakeHermes) (*ConsumerBalanceTracker, *fakeChain) {
+		tracker, totals, _ := newGrandTotalTestTracker(t, hermes)
+		chain := &fakeChain{}
+		chain.balance.Store(1000)
+		tracker.consumerBalanceChecker = chain
+		assert.NoError(t, totals.Store(1, testConsumer, testHermes, big.NewInt(100)))
+		return tracker, chain
+	}
+	assertNoBalance := func(t *testing.T, tracker *ConsumerBalanceTracker) {
+		_, ok := tracker.getBalance(1, testConsumer)
+		assert.False(t, ok, "the balance has changed after the stop")
+	}
+
+	for _, tt := range hermesAnswers {
+		t.Run("while asking Hermes, "+tt.name, func(t *testing.T) {
+			hermes := &fakeHermes{info: tt.info, err: tt.err, block: make(chan struct{})}
+			tracker, chain := newTracker(t, hermes)
+			done := make(chan error, 1)
+			go func() {
+				tracker.ForceBalanceUpdate(1, testConsumer)
+				done <- nil
+			}()
+			assert.Eventually(t, func() bool { return hermes.callCount() == 1 }, defaultWaitTime, time.Millisecond)
+
+			tracker.Stop()
+			close(hermes.block)
+
+			assert.NoError(t, waitForResult(done))
+			assertNoBalance(t, tracker)
+			assert.Zero(t, chain.calls.Load())
+		})
+	}
+
+	t.Run("while asking the blockchain", func(t *testing.T) {
+		tracker, chain := newTracker(t, &fakeHermes{info: hermesAnswers[0].info})
+		chain.onCall = tracker.Stop
+
+		tracker.ForceBalanceUpdate(1, testConsumer)
+
+		assert.EqualValues(t, 1, chain.calls.Load())
+		assertNoBalance(t, tracker)
+	})
+
+	t.Run("before it starts", func(t *testing.T) {
+		hermes := &fakeHermes{info: hermesAnswers[0].info}
+		tracker, chain := newTracker(t, hermes)
+		tracker.Stop()
+
+		tracker.ForceBalanceUpdate(1, testConsumer)
+
+		assertNoBalance(t, tracker)
+		assert.Zero(t, hermes.callCount())
+		assert.Zero(t, chain.calls.Load())
+	})
+}
+
 func TestConsumerBalanceTracker_StopEndsRestartedSync(t *testing.T) {
 	tracker, _, _ := newGrandTotalTestTracker(t, &fakeHermes{})
 	tracker.startJob(1, testConsumer, time.Hour, time.Hour)
@@ -356,9 +413,15 @@ func TestGrandTotal_KnownTotalKeepsTrackingTopUps(t *testing.T) {
 // fakeChain has a channel with a balance that can change.
 type fakeChain struct {
 	balance atomic.Int64
+	calls   atomic.Int64
+	onCall  func()
 }
 
 func (c *fakeChain) GetConsumerChannel(int64, common.Address, common.Address) (client.ConsumerChannel, error) {
+	c.calls.Add(1)
+	if c.onCall != nil {
+		c.onCall()
+	}
 	return client.ConsumerChannel{Balance: big.NewInt(c.balance.Load()), Settled: big.NewInt(0)}, nil
 }
 

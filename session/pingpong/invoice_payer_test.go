@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/mysteriumnetwork/node/core/connection/connectionstate"
 	"github.com/mysteriumnetwork/node/core/storage/boltdb"
@@ -404,67 +405,6 @@ func TestInvoicePayer_isInvoiceOK(t *testing.T) {
 	}
 }
 
-func TestInvoicePayer_incrementGrandTotalPromised(t *testing.T) {
-	type fields struct {
-		consumerTotalsStorage *mockConsumerTotalsStorage
-	}
-	type args struct {
-		amount *big.Int
-	}
-	tests := []struct {
-		name    string
-		fields  fields
-		args    args
-		wantErr bool
-		want    *big.Int
-	}{
-		{
-			name: "returns the error from storage",
-			fields: fields{
-				consumerTotalsStorage: &mockConsumerTotalsStorage{
-					bus: eventbus.New(),
-					err: errors.New("some error"),
-				},
-			},
-			args: args{
-				amount: big.NewInt(0),
-			},
-			wantErr: true,
-			want:    new(big.Int),
-		},
-		{
-			name: "adds to value if found",
-			fields: fields{
-				consumerTotalsStorage: &mockConsumerTotalsStorage{
-					bus: eventbus.New(),
-					res: big.NewInt(15),
-				},
-			},
-			args: args{
-				amount: big.NewInt(11),
-			},
-			wantErr: false,
-			want:    big.NewInt(26),
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			emt := &InvoicePayer{
-				deps: InvoicePayerDeps{
-					ConsumerTotalsStorage: tt.fields.consumerTotalsStorage,
-				},
-			}
-			if err := emt.incrementGrandTotalPromised(*tt.args.amount); (err != nil) != tt.wantErr {
-				t.Errorf("InvoicePayer.incrementGrandTotalPromised() error = %v, wantErr %v", err, tt.wantErr)
-			}
-			got := tt.fields.consumerTotalsStorage.calledWith
-			if got != nil && got.Cmp(tt.want) != 0 {
-				t.Errorf("InvoicePayer.incrementGrandTotalPromised() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
 func TestInvoicePayer_calculateAmountToPromise(t *testing.T) {
 	type fields struct {
 		peer                  identity.Identity
@@ -476,7 +416,7 @@ func TestInvoicePayer_calculateAmountToPromise(t *testing.T) {
 		fields        fields
 		invoice       crypto.Invoice
 		wantToPromise *big.Int
-		wantDiff      *big.Int
+		wantPromised  *big.Int
 		wantErr       bool
 	}{
 		{
@@ -498,7 +438,7 @@ func TestInvoicePayer_calculateAmountToPromise(t *testing.T) {
 			},
 			wantErr:       true,
 			wantToPromise: big.NewInt(0),
-			wantDiff:      big.NewInt(0),
+			wantPromised:  big.NewInt(0),
 		},
 		{
 			name: "does not take an unknown total for zero",
@@ -519,7 +459,7 @@ func TestInvoicePayer_calculateAmountToPromise(t *testing.T) {
 			},
 			wantErr:       true,
 			wantToPromise: big.NewInt(0),
-			wantDiff:      big.NewInt(0),
+			wantPromised:  big.NewInt(0),
 		},
 		{
 			name: "starts from zero if that is the known total",
@@ -539,7 +479,7 @@ func TestInvoicePayer_calculateAmountToPromise(t *testing.T) {
 				TransactorFee:  new(big.Int),
 			},
 			wantErr:       false,
-			wantDiff:      big.NewInt(10),
+			wantPromised:  big.NewInt(0),
 			wantToPromise: big.NewInt(10),
 		},
 		{
@@ -560,7 +500,7 @@ func TestInvoicePayer_calculateAmountToPromise(t *testing.T) {
 				TransactorFee:  new(big.Int),
 			},
 			wantErr:       false,
-			wantDiff:      big.NewInt(10),
+			wantPromised:  big.NewInt(100),
 			wantToPromise: big.NewInt(110),
 		},
 		{
@@ -581,7 +521,7 @@ func TestInvoicePayer_calculateAmountToPromise(t *testing.T) {
 				TransactorFee:  big.NewInt(0),
 			},
 			wantErr:       false,
-			wantDiff:      big.NewInt(9),
+			wantPromised:  big.NewInt(100),
 			wantToPromise: big.NewInt(109),
 		},
 	}
@@ -594,7 +534,7 @@ func TestInvoicePayer_calculateAmountToPromise(t *testing.T) {
 				},
 			}
 			emt.lastInvoice = tt.fields.lastInvoice
-			gotToPromise, gotDiff, err := emt.calculateAmountToPromise(tt.invoice)
+			gotToPromise, gotPromised, err := emt.calculateAmountToPromise(tt.invoice)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("InvoicePayer.calculateAmountToPromise() error = %v, wantErr %v", err, tt.wantErr)
 				return
@@ -602,8 +542,8 @@ func TestInvoicePayer_calculateAmountToPromise(t *testing.T) {
 			if gotToPromise.Cmp(tt.wantToPromise) != 0 {
 				t.Errorf("InvoicePayer.calculateAmountToPromise() gotToPromise = %v, want %v", gotToPromise, tt.wantToPromise)
 			}
-			if gotDiff.Cmp(tt.wantDiff) != 0 {
-				t.Errorf("InvoicePayer.calculateAmountToPromise() gotDiff = %v, want %v", gotDiff, tt.wantDiff)
+			if gotPromised.Cmp(tt.wantPromised) != 0 {
+				t.Errorf("InvoicePayer.calculateAmountToPromise() gotPromised = %v, want %v", gotPromised, tt.wantPromised)
 			}
 		})
 	}
@@ -675,9 +615,7 @@ func TestInvoicePayer_issueExchangeMessage_publishesEvents(t *testing.T) {
 	}, published[event.AppTopicGrandTotalChanged])
 }
 
-// Hermes may know about the promise as soon as it is sent. If the total was loaded from there
-// before the payer has raised it, the amount would count twice.
-func TestInvoicePayer_issueExchangeMessage_raisesTotalBeforeSending(t *testing.T) {
+func newTotalsTestPayer(t *testing.T, total int64) (*InvoicePayer, *ConsumerTotalsStorage) {
 	ks := identity.NewMockKeystore()
 	acc, err := ks.NewAccount("")
 	assert.NoError(t, err)
@@ -685,37 +623,124 @@ func TestInvoicePayer_issueExchangeMessage_raisesTotalBeforeSending(t *testing.T
 
 	consumer := identity.FromAddress(acc.Address.Hex())
 	totals := NewConsumerTotalsStorage(eventbus.New())
-	assert.NoError(t, totals.Store(1, consumer, common.Address{}, big.NewInt(100)))
+	assert.NoError(t, totals.Store(1, consumer, common.Address{}, big.NewInt(total)))
 
-	sent := false
-	payer := &InvoicePayer{
+	return &InvoicePayer{
 		deps: InvoicePayerDeps{
-			PeerExchangeMessageSender: exchangeMessageSenderFunc(func(msg crypto.ExchangeMessage) error {
-				sent = true
-				assert.EqualValues(t, 115, msg.Promise.Amount.Int64())
-				return totals.Store(1, consumer, common.Address{}, msg.Promise.Amount)
-			}),
-			ConsumerTotalsStorage: totals,
-			Ks:                    ks,
-			EventBus:              mocks.NewEventBus(),
-			Identity:              consumer,
-			ChainID:               1,
+			PeerExchangeMessageSender: &MockPeerExchangeMessageSender{},
+			ConsumerTotalsStorage:     totals,
+			Ks:                        ks,
+			EventBus:                  mocks.NewEventBus(),
+			Identity:                  consumer,
+			ChainID:                   1,
 		},
 		lastInvoice: crypto.Invoice{AgreementID: new(big.Int), AgreementTotal: new(big.Int), TransactorFee: new(big.Int)},
-	}
+	}, totals
+}
 
-	assert.NoError(t, payer.issueExchangeMessage(crypto.Invoice{
-		AgreementTotal: big.NewInt(15),
+func totalsTestInvoice(amount int64) crypto.Invoice {
+	return crypto.Invoice{
+		AgreementTotal: big.NewInt(amount),
 		AgreementID:    new(big.Int),
 		TransactorFee:  new(big.Int),
 		Hashlock:       "0x441Da57A51e42DAB7Daf55909Af93A9b00eEF23C",
-	}))
+	}
+}
+
+func assertPayerTotal(t *testing.T, payer *InvoicePayer, expected int64) {
+	t.Helper()
+	total, err := payer.deps.ConsumerTotalsStorage.Get(1, payer.deps.Identity, common.Address{})
+	assert.NoError(t, err)
+	assert.EqualValues(t, expected, total.Int64())
+}
+
+// Hermes may know about the promise as soon as it is sent. If the total was loaded from there
+// before the payer has raised it, the amount would count twice.
+func TestInvoicePayer_issueExchangeMessage_raisesTotalBeforeSending(t *testing.T) {
+	payer, totals := newTotalsTestPayer(t, 100)
+	sent := false
+	payer.deps.PeerExchangeMessageSender = exchangeMessageSenderFunc(func(msg crypto.ExchangeMessage) error {
+		sent = true
+		assert.EqualValues(t, 115, msg.Promise.Amount.Int64())
+		return totals.Store(1, payer.deps.Identity, common.Address{}, msg.Promise.Amount)
+	})
+
+	assert.NoError(t, payer.issueExchangeMessage(totalsTestInvoice(15)))
 
 	assert.True(t, sent)
-	total, err := totals.Get(1, consumer, common.Address{})
-	assert.NoError(t, err)
-	assert.EqualValues(t, 115, total.Int64())
+	assertPayerTotal(t, payer, 115)
 }
+
+// Hermes rejects a promise that does not continue from the latest total.
+func TestInvoicePayer_issueExchangeMessage_signsAgainIfTotalChanges(t *testing.T) {
+	payer, totals := newTotalsTestPayer(t, 100)
+	raises := []int64{300, 400}
+	signer := payer.deps.Ks
+	payer.deps.Ks = hashSignerFunc(func(a accounts.Account, hash []byte) ([]byte, error) {
+		if len(raises) > 0 {
+			assert.NoError(t, totals.Store(1, payer.deps.Identity, common.Address{}, big.NewInt(raises[0])))
+			raises = raises[1:]
+		}
+		return signer.SignHash(a, hash)
+	})
+	var sent []int64
+	payer.deps.PeerExchangeMessageSender = exchangeMessageSenderFunc(func(msg crypto.ExchangeMessage) error {
+		assert.True(t, msg.Promise.IsPromiseValid(payer.deps.Identity.ToCommonAddress()))
+		sent = append(sent, msg.Promise.Amount.Int64())
+		return nil
+	})
+
+	assert.NoError(t, payer.issueExchangeMessage(totalsTestInvoice(15)))
+
+	assert.Equal(t, []int64{415}, sent)
+	assertPayerTotal(t, payer, 415)
+}
+
+func TestInvoicePayer_issueExchangeMessage_parallelSessions(t *testing.T) {
+	const sessions, payment = 20, 15
+	first, _ := newTotalsTestPayer(t, 100)
+
+	var lock sync.Mutex
+	promised := make(map[int64]bool)
+	first.deps.PeerExchangeMessageSender = exchangeMessageSenderFunc(func(msg crypto.ExchangeMessage) error {
+		lock.Lock()
+		defer lock.Unlock()
+		promised[msg.Promise.Amount.Int64()] = true
+		return nil
+	})
+
+	var wg sync.WaitGroup
+	for i := 0; i < sessions; i++ {
+		payer := &InvoicePayer{deps: first.deps, lastInvoice: first.lastInvoice}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			assert.NoError(t, payer.issueExchangeMessage(totalsTestInvoice(payment)))
+		}()
+	}
+	wg.Wait()
+
+	// Every promise continues from another one.
+	for i := int64(1); i <= sessions; i++ {
+		assert.True(t, promised[100+i*payment], "nobody promised %d", 100+i*payment)
+	}
+	assertPayerTotal(t, first, 100+sessions*payment)
+}
+
+func TestInvoicePayer_issueExchangeMessage_sendsNothingWithoutTotal(t *testing.T) {
+	payer, _ := newTotalsTestPayer(t, 100)
+	payer.deps.ConsumerTotalsStorage = NewConsumerTotalsStorage(eventbus.New())
+	payer.deps.PeerExchangeMessageSender = exchangeMessageSenderFunc(func(crypto.ExchangeMessage) error {
+		t.Error("sent a promise without knowing the total")
+		return nil
+	})
+
+	assert.ErrorIs(t, payer.issueExchangeMessage(totalsTestInvoice(15)), ErrNotFound)
+}
+
+type hashSignerFunc func(accounts.Account, []byte) ([]byte, error)
+
+func (f hashSignerFunc) SignHash(a accounts.Account, hash []byte) ([]byte, error) { return f(a, hash) }
 
 type exchangeMessageSenderFunc func(crypto.ExchangeMessage) error
 
@@ -890,12 +915,8 @@ func (mcts *mockConsumerTotalsStorage) Store(chainID int64, id identity.Identity
 	return nil
 }
 
-func (mcts *mockConsumerTotalsStorage) Add(chainID int64, id identity.Identity, hermesID common.Address, amount *big.Int) error {
-	prevAmount := big.NewInt(0)
-	if mcts.res != nil {
-		prevAmount = mcts.res
-	}
-	mcts.calledWith = new(big.Int).Add(prevAmount, amount)
+func (mcts *mockConsumerTotalsStorage) CompareAndSwap(chainID int64, id identity.Identity, hermesID common.Address, old, amount *big.Int) (bool, error) {
+	mcts.calledWith = amount
 	if mcts.bus != nil {
 		go mcts.bus.Publish(event.AppTopicGrandTotalChanged, event.AppEventGrandTotalChanged{
 			ChainID:    chainID,
@@ -904,7 +925,7 @@ func (mcts *mockConsumerTotalsStorage) Add(chainID int64, id identity.Identity, 
 			ConsumerID: id,
 		})
 	}
-	return mcts.err
+	return mcts.err == nil, mcts.err
 }
 
 func (mcts *mockConsumerTotalsStorage) Get(chainID int64, id identity.Identity, hermesID common.Address) (*big.Int, error) {

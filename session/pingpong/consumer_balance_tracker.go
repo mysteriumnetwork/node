@@ -249,7 +249,7 @@ func (cbt *ConsumerBalanceTracker) GetBalance(chainID int64, id identity.Identit
 }
 
 func (cbt *ConsumerBalanceTracker) publishChangeEvent(id identity.Identity, before, after *big.Int) {
-	if before == nil || after == nil || before.Cmp(after) == 0 {
+	if before == nil || after == nil || before.Cmp(after) == 0 || cbt.isStopped() {
 		return
 	}
 
@@ -487,6 +487,9 @@ func (cbt *ConsumerBalanceTracker) ForceBalanceUpdate(chainID int64, id identity
 	if !ok {
 		fallback.BCBalance = big.NewInt(0)
 	}
+	if cbt.isStopped() {
+		return fallback.GetBalance()
+	}
 
 	addr, err := cbt.addressProvider.GetActiveChannelAddress(chainID, id.ToCommonAddress())
 	if err != nil {
@@ -502,6 +505,10 @@ func (cbt *ConsumerBalanceTracker) ForceBalanceUpdate(chainID int64, id identity
 
 	balance, err := cbt.alignWithHermes(chainID, id)
 	if err != nil {
+		// The error does not tell this reliably: the retry may replace it.
+		if cbt.isStopped() {
+			return fallback.GetBalance()
+		}
 		if !errors.Is(err, errBalanceNotOffchain) {
 			log.Error().Err(err).Msg("align with hermes failed with a critical error, offchain balance out of sync")
 		}
@@ -826,10 +833,8 @@ func (cbt *ConsumerBalanceTracker) raiseGrandTotal(data HermesUserInfo, chainID 
 	}
 
 	// The answer may have arrived after the node has stopped.
-	select {
-	case <-cbt.stop:
+	if cbt.isStopped() {
 		return nil, nil, errTrackerStopped
-	default:
 	}
 
 	grandTotal, err = cbt.consumerGrandTotalsStorage.Get(chainID, id, hermes)
@@ -862,11 +867,23 @@ func (cbt *ConsumerBalanceTracker) promisedAmount(data HermesUserInfo, chainID i
 	return promised, nil
 }
 
-// Stop ends all background work of the tracker.
+// Stop ends all background work of the tracker. Balances do not change after it has returned.
 func (cbt *ConsumerBalanceTracker) Stop() {
 	cbt.once.Do(func() {
+		cbt.balances.Lock()
+		defer cbt.balances.Unlock()
+
 		close(cbt.stop)
 	})
+}
+
+func (cbt *ConsumerBalanceTracker) isStopped() bool {
+	select {
+	case <-cbt.stop:
+		return true
+	default:
+		return false
+	}
 }
 
 func (cbt *ConsumerBalanceTracker) getBalance(chainID int64, id identity.Identity) (ConsumerBalance, bool) {
@@ -887,6 +904,10 @@ func (cbt *ConsumerBalanceTracker) getBalance(chainID int64, id identity.Identit
 func (cbt *ConsumerBalanceTracker) setBalance(chainID int64, id identity.Identity, balance ConsumerBalance) {
 	cbt.balances.Lock()
 	defer cbt.balances.Unlock()
+
+	if cbt.isStopped() {
+		return
+	}
 
 	cbt.balances.valuesMap[newBalanceKey(chainID, id)] = balance
 }

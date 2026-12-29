@@ -73,13 +73,23 @@ func TestConsumerTotalStorage(t *testing.T) {
 	assert.NoError(t, err)
 	assert.EqualValues(t, newAmount, a)
 
-	addAmount := big.NewInt(10)
-	err = consumerTotalsStorage.Add(1, channelAddress, hermesAddress, addAmount)
+	raisedAmount := big.NewInt(133)
+	// the amount is swapped only if the old one is right
+	swapped, err := consumerTotalsStorage.CompareAndSwap(1, channelAddress, hermesAddress, newLowerAmount, raisedAmount)
 	assert.NoError(t, err)
+	assert.False(t, swapped)
 
 	a, err = consumerTotalsStorage.Get(1, channelAddress, hermesAddress)
 	assert.NoError(t, err)
-	assert.EqualValues(t, new(big.Int).Add(newAmount, addAmount), a)
+	assert.EqualValues(t, newAmount, a)
+
+	swapped, err = consumerTotalsStorage.CompareAndSwap(1, channelAddress, hermesAddress, big.NewInt(123), raisedAmount)
+	assert.NoError(t, err)
+	assert.True(t, swapped)
+
+	a, err = consumerTotalsStorage.Get(1, channelAddress, hermesAddress)
+	assert.NoError(t, err)
+	assert.EqualValues(t, raisedAmount, a)
 
 	a, err = consumerTotalsStorage.Get(1, someOtherChannel, hermesAddress)
 	assert.NoError(t, err)
@@ -87,10 +97,10 @@ func TestConsumerTotalStorage(t *testing.T) {
 
 	someUnusedChannel := identity.FromAddress("someUnusedChannel")
 
-	addAmount = big.NewInt(15)
-	// an unknown total is not zero, so nothing can be added to it
-	err = consumerTotalsStorage.Add(1, someUnusedChannel, hermesAddress, addAmount)
+	// an unknown total is not zero, so there is nothing to continue from
+	swapped, err = consumerTotalsStorage.CompareAndSwap(1, someUnusedChannel, hermesAddress, new(big.Int), raisedAmount)
 	assert.Equal(t, ErrNotFound, err)
+	assert.False(t, swapped)
 
 	_, err = consumerTotalsStorage.Get(1, someUnusedChannel, hermesAddress)
 	assert.Equal(t, ErrNotFound, err)
