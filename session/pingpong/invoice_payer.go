@@ -45,6 +45,12 @@ var ErrWrongProvider = errors.New("wrong provider supplied")
 // ErrProviderOvercharge represents an issue where the provider is trying to overcharge us.
 var ErrProviderOvercharge = errors.New("provider is overcharging")
 
+// ErrInvalidInvoiceAmount represents an issue where an amount in the invoice is not valid.
+var ErrInvalidInvoiceAmount = errors.New("invalid amount in invoice")
+
+// errOutdatedInvoice represents an invoice that arrived after a newer one was paid.
+var errOutdatedInvoice = errors.New("outdated invoice")
+
 // consumerInvoiceBasicTolerance provider traffic amount compensation due to:
 //   - different MTU sizes
 //   - measurement timing inaccuracies
@@ -79,7 +85,9 @@ type InvoicePayer struct {
 	channelAddress identity.Identity
 
 	lastInvoice crypto.Invoice
-	deps        InvoicePayerDeps
+	// sessionPromised is the amount that was promised in this session.
+	sessionPromised *big.Int
+	deps            InvoicePayerDeps
 
 	dataTransferred     DataTransferred
 	dataTransferredLock sync.Mutex
@@ -120,6 +128,7 @@ func NewInvoicePayer(ipd InvoicePayerDeps) *InvoicePayer {
 			AgreementTotal: new(big.Int),
 			TransactorFee:  new(big.Int),
 		},
+		sessionPromised: new(big.Int),
 	}
 }
 
@@ -157,15 +166,23 @@ func (ip *InvoicePayer) Start() error {
 		case invoice := <-ip.deps.InvoiceChan:
 			log.Debug().Msgf("Invoice received: %v", invoice)
 			err := ip.isInvoiceOK(invoice)
+			if errors.Is(err, errOutdatedInvoice) {
+				// The provider sends the next invoice after a timeout, so a late one can arrive after it.
+				// The provider does not wait for the late one to be paid.
+				log.Info().Msgf("Skipping an outdated invoice: total %v, last paid total %v", invoice.AgreementTotal, ip.lastInvoice.AgreementTotal)
+				continue
+			}
 			if err != nil {
 				return errors.Wrap(err, "invoice not valid")
 			}
 
+			due := ip.amountDue(invoice)
 			err = ip.issueExchangeMessage(invoice)
 			if err != nil {
 				return err
 			}
 
+			ip.sessionPromised = new(big.Int).Add(ip.sessionPromised, due)
 			ip.lastInvoice = invoice
 		}
 	}
@@ -174,6 +191,14 @@ func (ip *InvoicePayer) Start() error {
 func (ip *InvoicePayer) isInvoiceOK(invoice crypto.Invoice) error {
 	if !strings.EqualFold(invoice.Provider, ip.deps.Peer.Address) {
 		return ErrWrongProvider
+	}
+
+	if err := validateInvoiceAmounts(invoice); err != nil {
+		return err
+	}
+
+	if ip.isSameAgreement(invoice) && invoice.AgreementTotal.Cmp(ip.lastInvoice.AgreementTotal) < 0 {
+		return errOutdatedInvoice
 	}
 
 	transferred := ip.getDataTransferred()
@@ -186,12 +211,43 @@ func (ip *InvoicePayer) isInvoiceOK(invoice crypto.Invoice) error {
 
 	log.Debug().Msgf("Estimated tolerance %.4v, upper bound %v", estimatedTolerance, upperBound)
 
-	if invoice.AgreementTotal.Cmp(upperBound) == 1 {
+	sessionTotal := new(big.Int).Add(ip.sessionPromised, ip.amountDue(invoice))
+	if sessionTotal.Cmp(upperBound) == 1 {
 		log.Warn().Msg("Provider trying to overcharge")
 		return ErrProviderOvercharge
 	}
 
 	return nil
+}
+
+// validateInvoiceAmounts checks that the agreement ID and the amounts are set and fit into a uint256.
+// The transactor fee has to be zero, because sessions have none.
+func validateInvoiceAmounts(invoice crypto.Invoice) error {
+	for _, amount := range []*big.Int{invoice.AgreementID, invoice.AgreementTotal, invoice.TransactorFee} {
+		if amount == nil || amount.Sign() < 0 || amount.BitLen() > 256 {
+			return ErrInvalidInvoiceAmount
+		}
+	}
+
+	if invoice.TransactorFee.Sign() != 0 {
+		return ErrInvalidInvoiceAmount
+	}
+
+	return nil
+}
+
+func (ip *InvoicePayer) isSameAgreement(invoice crypto.Invoice) bool {
+	return ip.lastInvoice.AgreementID.Cmp(invoice.AgreementID) == 0
+}
+
+// amountDue returns the part of the invoice that was not promised yet.
+func (ip *InvoicePayer) amountDue(invoice crypto.Invoice) *big.Int {
+	if !ip.isSameAgreement(invoice) {
+		// This is a new agreement, so its whole total is due.
+		return new(big.Int).Set(invoice.AgreementTotal)
+	}
+
+	return safeSub(invoice.AgreementTotal, ip.lastInvoice.AgreementTotal)
 }
 
 func estimateInvoiceTolerance(elapsed time.Duration, transferred DataTransferred) float64 {
@@ -222,16 +278,11 @@ func estimateInvoiceTolerance(elapsed time.Duration, transferred DataTransferred
 }
 
 func (ip *InvoicePayer) calculateAmountToPromise(invoice crypto.Invoice) (toPromise *big.Int, totalPromised *big.Int, err error) {
-	diff := safeSub(invoice.AgreementTotal, ip.lastInvoice.AgreementTotal)
+	diff := ip.amountDue(invoice)
 	totalPromised, err = ip.deps.ConsumerTotalsStorage.Get(ip.chainID(), ip.deps.Identity, ip.deps.HermesAddress)
 	if err != nil {
 		// A missing total is not zero. It has not been loaded from Hermes, which rejects lower promises.
 		return new(big.Int), new(big.Int), fmt.Errorf("could not get previous grand total: %w", err)
-	}
-
-	// This is a new agreement, we need to take in the agreement total and just add it to total promised
-	if ip.lastInvoice.AgreementID.Cmp(invoice.AgreementID) != 0 {
-		diff = invoice.AgreementTotal
 	}
 
 	log.Debug().Msgf("Loaded previous state: already promised: %v", totalPromised)

@@ -164,15 +164,20 @@ func invoiceReceiver(channel p2p.ChannelHandler, stop <-chan struct{}) (chan cry
 			return fmt.Errorf("could not unmarshal field transactorFee of value %v", transactorFee)
 		}
 
-		select {
-		case invoices <- crypto.Invoice{
+		invoice := crypto.Invoice{
 			AgreementID:    agreementID,
 			AgreementTotal: agreementTotal,
 			TransactorFee:  transactorFee,
 			Hashlock:       msg.GetHashlock(),
 			Provider:       msg.GetProvider(),
 			ChainID:        msg.GetChainID(),
-		}:
+		}
+		if err := validateInvoiceAmounts(invoice); err != nil {
+			return err
+		}
+
+		select {
+		case invoices <- invoice:
 		case <-stop:
 			return fmt.Errorf("invoice receiver stopped")
 		}
