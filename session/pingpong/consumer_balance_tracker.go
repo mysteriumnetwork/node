@@ -43,8 +43,8 @@ import (
 )
 
 const (
-	// maxGrandTotalLoads limits how many identities load their grand total at the same
-	// time, so that unlocking hundreds of them at once does not flood Hermes.
+	// maxGrandTotalLoads limits how many identities load their grand total at the same time
+	// after an unlock, so that unlocking hundreds of them at once does not flood Hermes.
 	maxGrandTotalLoads = 10
 
 	// grandTotalLoadTimeout is how long EnsureGrandTotal waits for Hermes.
@@ -294,6 +294,14 @@ func (cbt *ConsumerBalanceTracker) handleUnlockEvent(data identity.AppEventIdent
 	if err != nil {
 		log.Error().Err(err).Msg("Could not recover Grand Total Promised")
 		return
+	}
+
+	// The registration may have ended while waiting for Hermes. Its balance update has failed then.
+	if status == registry.InProgress {
+		status, err = cbt.registry.GetRegistrationStatus(data.ChainID, data.ID)
+		if err != nil {
+			log.Error().Err(err).Msg("Could not get registration status")
+		}
 	}
 
 	if status != registry.InProgress {
@@ -684,6 +692,14 @@ func (cbt *ConsumerBalanceTracker) recoverGrandTotalPromised(chainID int64, id i
 	}()
 
 	load := func() error {
+		// Connects do not need a slot. Otherwise they would have to wait for all these loads.
+		select {
+		case cbt.grandTotalLoadSlots <- struct{}{}:
+			defer func() { <-cbt.grandTotalLoadSlots }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+
 		return attempt(ctx, chainID, id, hermes)
 	}
 
@@ -779,19 +795,16 @@ func (cbt *ConsumerBalanceTracker) requestGrandTotal(ctx context.Context, chainI
 }
 
 func (cbt *ConsumerBalanceTracker) fetchGrandTotal(chainID int64, id identity.Identity, hermesID common.Address) error {
+	if cbt.isStopped() {
+		return errTrackerStopped
+	}
+
 	activeHermes, err := cbt.addressProvider.GetActiveHermes(chainID)
 	if err != nil {
 		return fmt.Errorf("could not get active hermes address: %w", err)
 	}
 	if hermesID != activeHermes {
 		return fmt.Errorf("hermes %s is not the active one (%s)", hermesID.Hex(), activeHermes.Hex())
-	}
-
-	select {
-	case cbt.grandTotalLoadSlots <- struct{}{}:
-		defer func() { <-cbt.grandTotalLoadSlots }()
-	case <-cbt.stop:
-		return errTrackerStopped
 	}
 
 	// The identity may have promised more on another node since the last answer was cached.

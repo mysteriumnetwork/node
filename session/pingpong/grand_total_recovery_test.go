@@ -28,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -389,6 +390,62 @@ func TestGrandTotal_UnregisteredBalanceDoesNotWaitForHermes(t *testing.T) {
 	assertGrandTotalUnknown(t, totals)
 }
 
+func TestGrandTotal_RegistrationEndsWhileHermesIsDown(t *testing.T) {
+	// More than one gwei. Otherwise, a connect would update the balance anyway.
+	bounty, channel := big.NewInt(1e15), big.NewInt(5e18)
+	hermes := &fakeHermes{err: errHermesDown}
+	tracker, _, bus := newGrandTotalTestTracker(t, hermes)
+	status := &changingRegistration{}
+	status.Store(int64(registry.InProgress))
+	tracker.registry = status
+	tracker.transactorRegistrationStatusProvider = &mockTransactor{statusToReturn: registry.TransactorStatusResponse{
+		Status:       registry.TransactorRegistrationEntryStatusCreated,
+		BountyAmount: bounty,
+		ChainID:      1,
+	}}
+	tracker.consumerBalanceChecker = &mockConsumerBalanceChecker{channelToReturn: client.ConsumerChannel{Balance: channel, Settled: new(big.Int)}}
+	tracker.cfg.LongSync.Interval = time.Hour
+	assert.NoError(t, tracker.Subscribe(bus))
+
+	bus.Publish(identity.AppTopicIdentityUnlock, identity.AppEventIdentityUnlock{ChainID: 1, ID: testConsumer})
+	assert.Eventually(t, func() bool {
+		return tracker.GetBalance(1, testConsumer).Cmp(bounty) == 0 && hermes.callCount() > 2
+	}, defaultWaitTime, time.Millisecond)
+
+	status.Store(int64(registry.Registered))
+	tracker.handleRegistrationEvent(registry.AppEventIdentityRegistration{ChainID: 1, ID: testConsumer, Status: registry.Registered})
+
+	hermes.answer(HermesUserInfo{}, ErrHermesNotFound)
+	assert.Eventually(t, func() bool { return tracker.GetBalance(1, testConsumer).Cmp(channel) == 0 }, defaultWaitTime, time.Millisecond)
+}
+
+type changingRegistration struct{ atomic.Int64 }
+
+func (r *changingRegistration) GetRegistrationStatus(int64, identity.Identity) (registry.RegistrationStatus, error) {
+	return registry.RegistrationStatus(r.Load()), nil
+}
+
+func TestGrandTotal_TracksTopUpsAfterLateRecovery(t *testing.T) {
+	hermes := &fakeHermes{err: errHermesDown}
+	tracker, _, bus := newGrandTotalTestTracker(t, hermes)
+	chain := &fakeChain{}
+	chain.balance.Store(1000)
+	tracker.consumerBalanceChecker = chain
+	tracker.cfg.LongSync.Interval = 5 * time.Millisecond
+	assert.NoError(t, tracker.Subscribe(bus))
+
+	bus.Publish(identity.AppTopicIdentityUnlock, identity.AppEventIdentityUnlock{ChainID: 1, ID: testConsumer})
+	assert.Eventually(t, func() bool { return hermes.callCount() > 2 }, defaultWaitTime, time.Millisecond)
+	hermes.answer(hermesAnswers[0].info, nil)
+	assert.Eventually(t, func() bool { return tracker.GetBalance(1, testConsumer).Int64() == 700 }, defaultWaitTime, time.Millisecond)
+
+	// The unlock and the new total start a few balance updates. Later ones come from the periodic sync.
+	calls := chain.calls.Load()
+	assert.Eventually(t, func() bool { return chain.calls.Load() > calls+5 }, defaultWaitTime, time.Millisecond)
+	chain.balance.Store(2000)
+	assert.Eventually(t, func() bool { return tracker.GetBalance(1, testConsumer).Int64() == 1700 }, defaultWaitTime, time.Millisecond)
+}
+
 func TestGrandTotal_KnownTotalKeepsTrackingTopUps(t *testing.T) {
 	hermes := &fakeHermes{err: errHermesDown}
 	tracker, totals, bus := newGrandTotalTestTracker(t, hermes)
@@ -440,14 +497,30 @@ func waitForResult(done <-chan error) error {
 	}
 }
 
-func TestGrandTotal_BackOffNeverGivesUp(t *testing.T) {
-	b := newGrandTotalBackOff().(*backoff.ExponentialBackOff)
+func TestGrandTotal_BackOff(t *testing.T) {
+	tracker := NewConsumerBalanceTracker(eventbus.New(), nil, nil, nil, nil, nil, nil, nil, defaultCfg)
+	b := tracker.newGrandTotalBackOff().(*backoff.ExponentialBackOff)
+	other := tracker.newGrandTotalBackOff()
+	// The retry starts with this too.
+	b.Reset()
+	other.Reset()
 	b.Clock = nextDayClock{}
-	for i := 0; i < 1000; i++ {
-		pause := b.NextBackOff()
-		assert.Greater(t, pause, time.Duration(0))
-		assert.LessOrEqual(t, pause, 3*time.Minute)
+
+	pauses := make([]time.Duration, 1000)
+	samePauses := 0
+	for i := range pauses {
+		pauses[i] = b.NextBackOff()
+		assert.Greater(t, pauses[i], time.Duration(0), "gave up")
+		assert.LessOrEqual(t, pauses[i], 3*time.Minute)
+		if pauses[i] == other.NextBackOff() {
+			samePauses++
+		}
 	}
+
+	assert.GreaterOrEqual(t, pauses[0], time.Second)
+	assert.LessOrEqual(t, pauses[0], 3*time.Second)
+	assert.GreaterOrEqual(t, pauses[20], time.Minute, "the pause does not grow")
+	assert.Less(t, samePauses, 10, "the pauses are not randomized")
 }
 
 type nextDayClock struct{}
@@ -460,7 +533,9 @@ func TestGrandTotal_ForceBalanceUpdate(t *testing.T) {
 			hermes := &fakeHermes{err: errHermesDown}
 			tracker, totals, _ := newGrandTotalTestTracker(t, hermes)
 
-			tracker.ForceBalanceUpdate(1, testConsumer)
+			// Without the total, nobody knows how much of the channel balance is left.
+			assert.Zero(t, tracker.ForceBalanceUpdate(1, testConsumer).Int64())
+			assert.Zero(t, tracker.GetBalance(1, testConsumer).Int64())
 			assertGrandTotalUnknown(t, totals)
 
 			hermes.answer(tt.info, tt.err)
@@ -557,6 +632,76 @@ func TestEnsureGrandTotal(t *testing.T) {
 		assert.ErrorIs(t, err, ErrNotFound)
 		assert.Zero(t, hermes.callCount())
 	})
+}
+
+func TestEnsureGrandTotal_DoesNotWaitForBackgroundLoads(t *testing.T) {
+	hanging := make(chan struct{})
+	defer close(hanging)
+	var hung atomic.Int64
+	hermes := consumerInfoFunc(func(id string) (HermesUserInfo, error) {
+		if id != testConsumer.Address {
+			hung.Add(1)
+			<-hanging
+		}
+		return hermesAnswers[0].info, nil
+	})
+	tracker, totals, bus := newGrandTotalTestTracker(t, hermes)
+	assert.NoError(t, tracker.Subscribe(bus))
+	for i := 1; i <= 2*maxGrandTotalLoads; i++ {
+		bus.Publish(identity.AppTopicIdentityUnlock, identity.AppEventIdentityUnlock{ChainID: 1, ID: identity.FromAddress(fmt.Sprintf("0x%040x", i))})
+	}
+	assert.Eventually(t, func() bool { return hung.Load() == maxGrandTotalLoads }, defaultWaitTime, time.Millisecond)
+
+	// The load after the unlock of this identity has to wait, the connect has not.
+	bus.Publish(identity.AppTopicIdentityUnlock, identity.AppEventIdentityUnlock{ChainID: 1, ID: testConsumer})
+	time.Sleep(20 * time.Millisecond)
+	assertGrandTotalUnknown(t, totals)
+
+	done := make(chan error, 1)
+	go func() { done <- tracker.EnsureGrandTotal(1, testConsumer, testHermes) }()
+	assert.NoError(t, waitForResult(done))
+	assertGrandTotal(t, totals, 300)
+}
+
+type consumerInfoFunc func(id string) (HermesUserInfo, error)
+
+func (f consumerInfoFunc) GetConsumerData(_ int64, id string, _ time.Duration) (HermesUserInfo, error) {
+	return f(id)
+}
+
+func TestEnsureGrandTotal_GivesUpIfHermesHangs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hermes := &fakeHermes{block: make(chan struct{})}
+		defer close(hermes.block)
+		tracker, _, _ := newGrandTotalTestTracker(t, hermes)
+
+		start := time.Now()
+		assert.ErrorIs(t, tracker.EnsureGrandTotal(1, testConsumer, testHermes), context.DeadlineExceeded)
+		assert.Equal(t, 10*time.Second, time.Since(start))
+	})
+}
+
+func TestEnsureGrandTotal_DoesNotAskHermesAfterStop(t *testing.T) {
+	hermes := &fakeHermes{info: hermesAnswers[0].info}
+	tracker, totals, _ := newGrandTotalTestTracker(t, hermes)
+	tracker.Stop()
+
+	assert.ErrorIs(t, tracker.EnsureGrandTotal(1, testConsumer, testHermes), errTrackerStopped)
+	assertGrandTotalUnknown(t, totals)
+	assert.Zero(t, hermes.callCount())
+}
+
+func TestEnsureGrandTotal_ReadableErrorIfAnswerIsEmpty(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	tracker, totals, _ := newGrandTotalTestTracker(t, NewHermesCaller(requests.NewHTTPClient("0.0.0.0", time.Second), server.URL))
+
+	err := tracker.EnsureGrandTotal(1, testConsumer, testHermes)
+
+	assert.EqualError(t, err, "could not request consumer data from hermes: Unknown error, HTTP status 503")
+	assertGrandTotalUnknown(t, totals)
 }
 
 func TestGrandTotal_CallersShareOneRequest(t *testing.T) {

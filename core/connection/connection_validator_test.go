@@ -154,6 +154,20 @@ func TestValidator_Validate_PromisedAmountUnknown(t *testing.T) {
 	assert.ErrorIs(t, err, hermesDown)
 }
 
+func TestValidator_Validate_ChecksPromisedAmountOfThisConnection(t *testing.T) {
+	balances := &mockConsumerBalanceGetter{toReturn: big.NewInt(101)}
+	consumer := identity.FromAddress("whatever")
+
+	assert.NoError(t, NewValidator(balances, &mockUnlockChecker{toReturn: true}).Validate(137, consumer, hermesID, market.Price{
+		PricePerHour: big.NewInt(100),
+		PricePerGiB:  big.NewInt(100),
+	}))
+
+	assert.EqualValues(t, 137, balances.grandTotalChainID)
+	assert.Equal(t, consumer, balances.grandTotalConsumer)
+	assert.Equal(t, hermesID, balances.grandTotalHermes)
+}
+
 type mockUnlockChecker struct {
 	toReturn bool
 }
@@ -167,10 +181,14 @@ type mockConsumerBalanceGetter struct {
 	toReturn    *big.Int
 	forceReturn *big.Int
 
-	grandTotalErr error
+	grandTotalErr      error
+	grandTotalChainID  int64
+	grandTotalConsumer identity.Identity
+	grandTotalHermes   common.Address
 }
 
 func (mcbg *mockConsumerBalanceGetter) EnsureGrandTotal(chainID int64, id identity.Identity, hermesID common.Address) error {
+	mcbg.grandTotalChainID, mcbg.grandTotalConsumer, mcbg.grandTotalHermes = chainID, id, hermesID
 	return mcbg.grandTotalErr
 }
 

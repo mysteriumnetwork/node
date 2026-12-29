@@ -48,6 +48,9 @@ type HermesErrorResponse struct {
 
 // Error returns the associated error
 func (aer HermesErrorResponse) Error() string {
+	if aer.c == nil {
+		return aer.ErrorMessage
+	}
 	return aer.c.Error()
 }
 
@@ -427,7 +430,7 @@ func (ac *HermesCaller) doRequest(req *http.Request, to any) error {
 	// parse error body
 	hermesError := HermesErrorResponse{}
 	if string(body) == "" {
-		hermesError.ErrorMessage = "Unknown error"
+		hermesError.ErrorMessage = fmt.Sprintf("Unknown error, HTTP status %d", resp.StatusCode)
 		return hermesError
 	}
 

@@ -71,7 +71,7 @@ var (
 	consumerID            = identity.FromAddress("identity-1")
 	consumerLocation      = locationstate.Location{Country: "CH"}
 	activeProviderID      = identity.FromAddress("fake-node-1")
-	hermesID              = common.HexToAddress("hermes")
+	hermesID              = common.HexToAddress("0x4e5")
 	activeProviderContact = market.Contact{
 		Type:       p2p.ContactTypeV1,
 		Definition: p2p.ContactDefinition{},
@@ -172,6 +172,14 @@ func (tc *testContext) SetupTest() {
 	tc.connManager.timeGetter = func() time.Time {
 		return tc.mockTime
 	}
+}
+
+func (tc *testContext) TestConnectValidatesTheGivenHermes() {
+	validator := &mockValidator{errorToReturn: ErrInsufficientBalance}
+	tc.connManager.validator = validator
+
+	assert.Equal(tc.T(), ErrInsufficientBalance, tc.connManager.Connect(consumerID, hermesID, activeProposalLookup, ConnectParams{}))
+	assert.Equal(tc.T(), hermesID, validator.hermesID)
 }
 
 func (tc *testContext) TestWhenNoConnectionIsMadeStatusIsNotConnected() {
@@ -887,9 +895,11 @@ func (m *mockP2PChannel) ID() string {
 
 type mockValidator struct {
 	errorToReturn error
+	hermesID      common.Address
 }
 
 func (mv *mockValidator) Validate(chainID int64, consumerID identity.Identity, hermesID common.Address, price market.Price) error {
+	mv.hermesID = hermesID
 	return mv.errorToReturn
 }
 
