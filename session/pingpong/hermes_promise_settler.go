@@ -406,11 +406,6 @@ func (aps *hermesPromiseSettler) listenForSettlementRequests() {
 		case <-aps.stop:
 			return
 		case p := <-aps.settleQueue:
-			// A request queued before an earlier settlement failed must not go out during the wait.
-			if aps.isWaitingAfterFailedSettle(p.provider, p.hermesID) {
-				continue
-			}
-
 			channel, found := aps.channelProvider.Get(p.promise.ChainID, p.provider, p.hermesID)
 			if !found {
 				continue
@@ -432,15 +427,24 @@ func (aps *hermesPromiseSettler) listenForSettlementRequests() {
 			}
 			channel.Beneficiary = beneficiary
 
-			go aps.settle(
-				settleFunc,
-				p.provider,
-				p.hermesID,
-				p.promise,
-				channel.Beneficiary,
-				channel.Channel.Settled,
-				p.maxFee,
-			)
+			go func() {
+				// A request queued before an earlier settlement failed must not go out during the wait.
+				// This needs the settler lock, which handleHermesPromiseReceived holds while it waits for a
+				// place in the queue, so the check must not stop this loop.
+				if aps.isWaitingAfterFailedSettle(p.provider, p.hermesID) {
+					return
+				}
+
+				_ = aps.settle(
+					settleFunc,
+					p.provider,
+					p.hermesID,
+					p.promise,
+					channel.Beneficiary,
+					channel.Channel.Settled,
+					p.maxFee,
+				)
+			}()
 		}
 	}
 }
