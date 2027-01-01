@@ -307,3 +307,42 @@ func TestPromiseSettler_listenerSkipsQueuedRequestDuringWait(t *testing.T) {
 
 	assert.Equal(t, 0, tr.count())
 }
+
+// handleHermesPromiseReceived queues a settlement while it holds the settler lock. When the queue is
+// full it waits there, so the listener has to keep emptying the queue without needing that lock.
+func TestPromiseSettler_listenerEmptiesQueueWhileLockIsHeld(t *testing.T) {
+	settled := units.FloatEthToBigIntWei(100)
+	promise := crypto.Promise{Amount: new(big.Int).Add(settled, units.FloatEthToBigIntWei(21)), Fee: big.NewInt(5000), R: make([]byte, 32)}
+
+	settler := hermesPromiseSettler{
+		currentState: map[identity.Identity]settlementState{
+			mockID: {registered: true, settleInProgress: map[common.Address]struct{}{}},
+		},
+		transactor: &mockTransactor{
+			feesToReturn: registry.FeesResponse{Fee: big.NewInt(5000)},
+			settleError:  errors.New("example failure"),
+		},
+		hermesCallerFactory:     (&mockHermesCallerFactory{}).Get,
+		hermesURLGetter:         &mockHermesURLGetter{},
+		bc:                      &mockProviderChannelStatusProvider{calculatedFees: big.NewInt(20000)},
+		addressProvider:         newMockAddressProvider(),
+		beneficiaryLocalStorage: newMockAddressStorage(),
+		channelProvider: &mockHermesChannelProvider{channelToReturn: NewHermesChannel("1", mockID, hermesID,
+			client.ProviderChannel{Stake: big.NewInt(0), Settled: settled}, HermesPromise{Promise: promise}, beneficiaryID)},
+		config:      cfg,
+		settleQueue: make(chan receivedPromise, 1),
+		stop:        make(chan struct{}),
+	}
+	go settler.listenForSettlementRequests()
+	defer close(settler.stop)
+
+	settler.lock.Lock()
+	defer settler.lock.Unlock()
+	for i := 0; i < 5; i++ {
+		select {
+		case settler.settleQueue <- receivedPromise{provider: mockID, hermesID: hermesID, promise: promise, beneficiary: beneficiaryID}:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("request %d was not accepted, the listener waits for the lock", i+1)
+		}
+	}
+}
