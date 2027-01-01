@@ -69,7 +69,7 @@ override_dh_auto_test:
 ' > debian/rules; chmod +x debian/rules
 
 debuild -S -sa -us -uc -d
-debsign -p 'gpg --digest-algo SHA256' -k A197201433627AB4 ../myst_${VERSION}+build${BUILD}+${DISTR}_source.changes
+debsign -p 'gpg --digest-algo SHA256' -k 40753F68CD3628CC ../myst_${VERSION}+build${BUILD}+${DISTR}_source.changes
 
 # We have to add this configuration to enable SFTP since default FTP timeouts on Travis CI.
 echo "[myst-ppa]
