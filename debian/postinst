@@ -62,6 +62,33 @@ function ensure_paths {
     fi
 }
 
+# Nodes installed with install.sh trust only the key that ppa.mysterium.network
+# used at that time. Add its next key, so that updates keep working after the
+# repository switches to it.
+function trust_next_ppa_key {
+    local keyring="/etc/apt/keyrings/mysterium.gpg"
+    local next_key="$OS_DIR_INSTALLATION/mysterium-ppa-next.asc"
+    local tmp
+
+    if [[ ! -s $keyring || ! -s $next_key ]]; then
+        return 0
+    fi
+
+    tmp=$(mktemp -d) || return 1
+    # Same as "gpg --dearmor", but gpg may not be installed.
+    sed -n '/^$/,/^-----END/p' "$next_key" | grep -v -e '^=' -e '^-' | base64 -d > "$tmp/key" \
+        && [[ -s $tmp/key ]] \
+        && if ! tail -c "$(stat -c %s "$tmp/key")" "$keyring" | cmp -s - "$tmp/key"; then
+            printf "Adding the next key of ppa.mysterium.network..\n" \
+                && cp -p "$keyring" "$keyring.tmp" \
+                && cat "$tmp/key" >> "$keyring.tmp" \
+                && mv -f "$keyring.tmp" "$keyring"
+        fi
+    local result=$?
+    rm -rf "$tmp" "$keyring.tmp"
+    return $result
+}
+
 printf "Creating user '$DAEMON_USER:$DAEMON_GROUP'...\n" \
     && useradd --system -U $DAEMON_USER -G root -s /bin/false -m -d $OS_DIR_DATA \
     && usermod -a -G root $DAEMON_USER \
@@ -83,6 +110,8 @@ fi
 if [[ ! -f /etc/default/myst-updater ]]; then
     cp $OS_DIR_INSTALLATION/myst-updater.default /etc/default/myst-updater
 fi
+
+trust_next_ppa_key || echo "could not add the next repository key, ignoring"
 
 # TODO remove temporary fix for starting all services instead of wireguard.
 sed -i 's/^SERVICE_OPTS="wireguard"$/SERVICE_OPTS=""/g' $DAEMON_DEFAULT
