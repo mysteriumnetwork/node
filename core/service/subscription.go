@@ -18,6 +18,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 	"time"
@@ -102,6 +103,11 @@ func subscribeSessionDestroy(mng *SessionManager, ch p2p.ChannelHandler) {
 			sessionID := si.GetSessionID()
 
 			err := mng.Destroy(consumerID, sessionID)
+			if errors.Is(err, ErrorSessionNotExists) {
+				// Already closed by the provider, for example after failed pings or by a newer session of the consumer.
+				log.Debug().Msgf("Session %s is not active, nothing to destroy", sessionID)
+				return
+			}
 			if err != nil {
 				log.Err(err).Msgf("Could not destroy session %s: %v", sessionID, err)
 			}
