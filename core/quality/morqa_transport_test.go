@@ -22,6 +22,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -204,4 +206,63 @@ type mockLocationResolver struct{}
 
 func (mlr *mockLocationResolver) GetOrigin() locationstate.Location {
 	return locationstate.Location{}
+}
+
+func TestMORQA_ProviderQuality_HandlesErrorResponses(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		status   int
+		body     string
+		expected string
+	}{
+		{
+			name:     "rate limit with a plain text body",
+			status:   http.StatusTooManyRequests,
+			body:     "Too many requests. Try again in 47.999980091s\n",
+			expected: "server response invalid: 429 Too Many Requests (%s/provider/quality). Possible error: Too many requests. Try again in 47.999980091s",
+		},
+		{
+			name:     "server error with a JSON message",
+			status:   http.StatusInternalServerError,
+			body:     `{"message": "internal error"}`,
+			expected: "server response invalid: 500 Internal Server Error (%s/provider/quality). Possible error: internal error",
+		},
+		{
+			name:     "server error with a long body",
+			status:   http.StatusBadGateway,
+			body:     strings.Repeat("a", 2*maxErrorMessageLength),
+			expected: "server response invalid: 502 Bad Gateway (%s/provider/quality). Possible error: " + strings.Repeat("a", maxErrorMessageLength),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var requestCount atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requestCount.Add(1)
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer server.Close()
+
+			morqa := NewMorqaClient(httpClient, server.URL, signerFactory)
+
+			// The second call is answered from the cache and has to report the same error.
+			for i := 0; i < 2; i++ {
+				_, err := morqa.ProviderQuality(identity.FromAddress(testProviderID))
+				assert.EqualError(t, err, fmt.Sprintf(tt.expected, server.URL))
+			}
+			assert.EqualValues(t, 1, requestCount.Load())
+		})
+	}
+}
+
+func TestMORQA_MonitoringStatus_HandlesErrorResponses(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"` + testProviderID + `": {"monitoring_status": "success"}}`))
+	}))
+	defer server.Close()
+
+	morqa := NewMorqaClient(httpClient, server.URL, signerFactory)
+
+	assert.Empty(t, morqa.MonitoringStatus([]string{testProviderID}))
 }

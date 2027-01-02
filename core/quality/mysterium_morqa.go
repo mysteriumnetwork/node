@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,6 +44,8 @@ const (
 	maxBatchMetricsToWait = 30 * time.Second
 
 	maxBatchSentFails = 3
+
+	maxErrorMessageLength = 256
 )
 
 type metric struct {
@@ -550,6 +553,11 @@ func (m *MysteriumMORQA) doRequestAndCacheResponse(request *http.Request, ttl ti
 	}
 	defer response.Body.Close()
 
+	if err := parseResponseError(response); err != nil {
+		m.cache.Set("err"+request.URL.RequestURI(), err, ttl)
+		return err
+	}
+
 	if err := parseResponseJSON(response, dto); err != nil {
 		m.cache.Set("err"+request.URL.RequestURI(), err, ttl)
 		return err
@@ -573,22 +581,30 @@ type errorDTO struct {
 	Message string `json:"message"`
 }
 
-// Sometimes we can get json message with single "message" field which represents error - try to get that.
+// parseResponseError returns an error for any response without a success status.
+// The body is either a JSON with a single "message" field or a plain text, e.g. when requests are rate limited.
 func parseResponseError(response *http.Response) error {
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
 		return nil
 	}
 
-	var parsedBody errorDTO
-
 	var message string
 
-	err := parseResponseJSON(response, &parsedBody)
+	body, err := io.ReadAll(response.Body)
 	if err != nil {
 		message = err.Error()
 	} else {
-		message = parsedBody.Message
+		message = parseErrorMessage(body)
 	}
 
-	return fmt.Errorf("server response invalid: %s (%s). Possible error: %s", response.Status, response.Request.URL, message)
+	return fmt.Errorf("server response invalid: %s (%s). Possible error: %.*s", response.Status, response.Request.URL, maxErrorMessageLength, message)
+}
+
+func parseErrorMessage(body []byte) string {
+	var parsedBody errorDTO
+	if err := json.Unmarshal(body, &parsedBody); err == nil && parsedBody.Message != "" {
+		return parsedBody.Message
+	}
+
+	return strings.TrimSpace(string(body))
 }
