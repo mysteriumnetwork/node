@@ -321,7 +321,7 @@ func BuildMystDocumentationImage(tags []string, push bool) error {
 	return buildDockerImage(
 		path.Join("bin", "docs_docker", "Dockerfile"),
 		nil,
-		"mysteriumnetwork/documentation",
+		"", // The image is one file on top of Redoc, so a build cache saves nothing.
 		tags,
 		push,
 		[]string{
