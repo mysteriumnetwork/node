@@ -68,24 +68,33 @@ function ensure_paths {
 function trust_next_ppa_key {
     local keyring="/etc/apt/keyrings/mysterium.gpg"
     local next_key="$OS_DIR_INSTALLATION/mysterium-ppa-next.asc"
-    local tmp
+    # Of the decoded key, as "gpg --dearmor" writes it.
+    local next_key_sha256="6a5b00247bfdce44f6325a53b4c8263f1da2629a1bc3bd49588ecb29f08196cc"
+    local key new_keyring
+    local result=1
 
-    if [[ ! -s $keyring || ! -s $next_key ]]; then
+    if [[ ! -s $keyring ]]; then
         return 0
     fi
 
-    tmp=$(mktemp -d) || return 1
-    # Same as "gpg --dearmor", but gpg may not be installed.
-    sed -n '/^$/,/^-----END/p' "$next_key" | grep -v -e '^=' -e '^-' | base64 -d > "$tmp/key" \
-        && [[ -s $tmp/key ]] \
-        && if ! tail -c "$(stat -c %s "$tmp/key")" "$keyring" | cmp -s - "$tmp/key"; then
-            printf "Adding the next key of ppa.mysterium.network..\n" \
-                && cp -p "$keyring" "$keyring.tmp" \
-                && cat "$tmp/key" >> "$keyring.tmp" \
-                && mv -f "$keyring.tmp" "$keyring"
-        fi
-    local result=$?
-    rm -rf "$tmp" "$keyring.tmp"
+    key=$(mktemp) || return 1
+    # Decode without gpg, which may not be installed.
+    sed -n '/^$/,/^-----END/p' "$next_key" | grep -v -e '^=' -e '^-' | base64 -d > "$key"
+
+    if ! echo "$next_key_sha256  $key" | sha256sum -c --status; then
+        printf "The next key of ppa.mysterium.network is damaged\n"
+    elif tail -c "$(stat -c %s "$key")" "$keyring" | cmp -s - "$key"; then
+        result=0
+    elif new_keyring=$(mktemp "$keyring.XXXXXX"); then
+        printf "Adding the next key of ppa.mysterium.network..\n" \
+            && cp -p "$keyring" "$new_keyring" \
+            && cat "$key" >> "$new_keyring" \
+            && mv -f "$new_keyring" "$keyring" \
+            && result=0
+        rm -f "$new_keyring"
+    fi
+
+    rm -f "$key"
     return $result
 }
 
