@@ -35,6 +35,10 @@ import (
 
 type renewingAuth struct{}
 
+const testCookieName = "token_test"
+
+func (renewingAuth) CookieName() string { return testCookieName }
+
 func (renewingAuth) ValidateToken(token string) (bool, error) {
 	if token == "invalid" {
 		return false, errors.New("invalid token")
@@ -46,13 +50,13 @@ func (renewingAuth) RenewToken(token string) (*auth.JWT, error) {
 	if token == "fresh" {
 		return nil, nil
 	}
-	return &auth.JWT{Token: "renewed", ExpirationTime: time.Now().Add(time.Hour)}, nil
+	return &auth.JWT{Token: "renewed", ExpirationTime: time.Now().Add(time.Hour), CookieName: testCookieName}, nil
 }
 
 func TestReverseProxy_RenewsBrowserSession(t *testing.T) {
 	tequilapi := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/auth/logout" {
-			http.SetCookie(w, &http.Cookie{Name: auth.JWTCookieName, Value: "", Path: "/"})
+			http.SetCookie(w, &http.Cookie{Name: testCookieName, Value: "", Path: "/"})
 		}
 	}))
 	defer tequilapi.Close()
@@ -83,7 +87,7 @@ func TestReverseProxy_RenewsBrowserSession(t *testing.T) {
 			req, err := http.NewRequest(http.MethodGet, nodeUI.URL+test.path, nil)
 			require.NoError(t, err)
 			if test.cookie != "" {
-				req.AddCookie(&http.Cookie{Name: auth.JWTCookieName, Value: test.cookie})
+				req.AddCookie(&http.Cookie{Name: testCookieName, Value: test.cookie})
 			}
 			if test.header != "" {
 				req.Header.Set("Authorization", test.header)

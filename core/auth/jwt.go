@@ -20,6 +20,7 @@ package auth
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"time"
 
@@ -35,18 +36,21 @@ type passwordHashProvider interface {
 type JWTAuthenticator struct {
 	encryptionKey []byte
 	passwords     passwordHashProvider
+	cookieName    string
 }
 
 // JWT contains token details
 type JWT struct {
 	Token          string
 	ExpirationTime time.Time
+	// CookieName is the name of the cookie the token is kept in, see JWTAuthenticator.CookieName.
+	CookieName string
 }
 
 // Cookie returns the cookie which keeps the token in a browser.
 func (token JWT) Cookie() *http.Cookie {
 	return &http.Cookie{
-		Name:     JWTCookieName,
+		Name:     token.CookieName,
 		Value:    token.Token,
 		Expires:  token.ExpirationTime,
 		HttpOnly: true,
@@ -58,8 +62,12 @@ func (token JWT) Cookie() *http.Cookie {
 // JWTEncryptionKey contains the encryption key for JWT
 type JWTEncryptionKey []byte
 
-// JWTCookieName name of the cookie JWT token is stored in
-const JWTCookieName string = "token"
+// JWTCookieNamePrefix is the start of the name of the cookie the JWT token is stored in.
+// The full name is unique per node, see CookieName.
+const JWTCookieNamePrefix string = "token_"
+
+// cookieNameLabel separates the cookie-name derivation from any other use of the key.
+const cookieNameLabel = "tequilapi cookie name"
 
 type jwtClaims struct {
 	Username string           `json:"username"`
@@ -81,6 +89,7 @@ func NewJWTAuthenticator(encryptionKey JWTEncryptionKey, passwords passwordHashP
 	return &JWTAuthenticator{
 		encryptionKey: encryptionKey,
 		passwords:     passwords,
+		cookieName:    cookieNameForKey(encryptionKey),
 	}
 }
 
@@ -92,7 +101,13 @@ func (jwtAuth *JWTAuthenticator) CreateToken(username string) (JWT, error) {
 	}
 
 	now := time.Now()
-	return signToken(key, username, now, sessionExpiration(now, now))
+	token, err := signToken(key, username, now, sessionExpiration(now, now))
+	if err != nil {
+		return JWT{}, err
+	}
+
+	token.CookieName = jwtAuth.cookieName
+	return token, nil
 }
 
 // ValidateToken validates a JWT token
@@ -136,6 +151,7 @@ func (jwtAuth *JWTAuthenticator) RenewToken(token string) (*JWT, error) {
 		return nil, err
 	}
 
+	renewed.CookieName = jwtAuth.cookieName
 	return &renewed, nil
 }
 
@@ -193,4 +209,22 @@ func (jwtAuth *JWTAuthenticator) signingKey() ([]byte, error) {
 	mac.Write([]byte(passwordHash))
 
 	return mac.Sum(nil), nil
+}
+
+// CookieName returns the name of the cookie this node keeps its login token in.
+//
+// Browsers scope cookies per host, not per port. Two nodes opened through the same
+// host (e.g. Docker port mappings 4449 and 4450 on one machine) would otherwise
+// overwrite each other's login cookie. The name is derived from the node's own JWT
+// key, so it is unique per node and stable across restarts, and reveals nothing
+// about the key. It uses the fixed key, not the signing key, so it also stays the
+// same when the password changes.
+func (jwtAuth *JWTAuthenticator) CookieName() string {
+	return jwtAuth.cookieName
+}
+
+func cookieNameForKey(key []byte) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(cookieNameLabel))
+	return JWTCookieNamePrefix + hex.EncodeToString(mac.Sum(nil)[:4])
 }
